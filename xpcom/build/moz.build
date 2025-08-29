@@ -39,6 +39,10 @@ if CONFIG["OS_ARCH"] == "WINNT":
         "PoisonIOInterposerWin.cpp",
     ]
 elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
+    SOURCES += [
+        "CryptoIOInterposerBase.cpp",
+        "CryptoIOInterposerMac.cpp",
+    ]
     UNIFIED_SOURCES += [
         "PoisonIOInterposerBase.cpp",
         "PoisonIOInterposerMac.cpp",
