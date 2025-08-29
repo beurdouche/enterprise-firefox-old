@@ -9,11 +9,9 @@
 
 #include "CryptoIOInterposer.h"
 
-#include <algorithm>
 #include <stdio.h>
-#include <vector>
-#include <unordered_map>
 #include <cmath>
+#include <algorithm>
 
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -47,6 +45,8 @@
 #include "nsCRTGlue.h"
 #include "nsLiteralString.h"
 
+// NSS encryption functions are in CryptoIOInterposerNSS.cpp
+
 namespace {
 
 // Keep track of cryptoed state. Notice that there is no reason to lock access
@@ -54,6 +54,8 @@ namespace {
 // ClearCryptoIOInterposer which may only be called on the main-thread when no
 // other threads are running.
 static bool sIOCryptoed = false;
+
+// AES-GCM constants and functions are now in CryptoIOInterposerNSS.cpp
 
 /************************ Internal System Call Declarations ************************/
 
@@ -80,8 +82,7 @@ static write_t gOriginalWrite = nullptr;
 static pread_t gOriginalPread = nullptr;
 static pwrite_t gOriginalPwrite = nullptr;
 
-// Block size for encryption (same as Windows implementation)
-static const size_t BLOCK_SIZE = 16;
+// Block sizes are now defined in shared CryptoIOInterposerNSS.cpp
 
 bool IsFileUnderProfile(const char* aFilename) {
   if (mozilla::profileRoot.Length() == 0) {
@@ -98,25 +99,7 @@ bool isFdTracked(int aFd) {
   return fdHandlesOfInterest.find(aFd) != fdHandlesOfInterest.end();
 }
 
-/*************************** Encryption/Decryption Stubs ***************************/
-
-// Stub encryption function - to be implemented later
-void encrypt(size_t aLength, void* aBuffer) {
-  // TODO: Implement actual encryption
-  // For now, this is a no-op to maintain file integrity during development
-  printf_stderr("CryptoIOInterposer: ENCRYPT called with %zu bytes at %p\n", aLength, aBuffer);
-  (void)aLength;
-  (void)aBuffer;
-}
-
-// Stub decryption function - to be implemented later  
-void decrypt(size_t aLength, void* aBuffer) {
-  // TODO: Implement actual decryption
-  // For now, this is a no-op to maintain file integrity during development
-  printf_stderr("CryptoIOInterposer: DECRYPT called with %zu bytes at %p\n", aLength, aBuffer);
-  (void)aLength;
-  (void)aBuffer;
-}
+// Legacy encrypt/decrypt functions removed - only real AES-GCM encryption is used via mozilla::AESGCMEncrypt/AESGCMDecrypt
 
 /*************************** Interposed System Calls ***************************/
 
@@ -155,88 +138,353 @@ static int InterposedClose(int fd) {
   return gOriginalClose(fd);
 }
 
-// Interposed read function  
+// Block computation functions are now in shared CryptoIOInterposerNSS.cpp
+
+// Interposed read function with AES-GCM decryption
 static ssize_t InterposedRead(int fd, void* buf, size_t count) {
-  ssize_t result = gOriginalRead(fd, buf, count);
-  
-  if (result > 0 && isFdTracked(fd)) {
-    printf_stderr("CryptoIOInterposer: Read %zd bytes from tracked fd %d\n", result, fd);
-    // TODO: Decrypt the data here
-    decrypt(result, buf);
+  if (!isFdTracked(fd)) {
+    return gOriginalRead(fd, buf, count);
   }
+
+  printf_stderr("CryptoIOInterposer: Encrypted read %zu bytes from tracked fd %d\n", count, fd);
+
+  // Get current file position for block calculation
+  off_t currentPos = lseek(fd, 0, SEEK_CUR);
+  if (currentPos == -1) {
+    return gOriginalRead(fd, buf, count);  // Fall back to regular read
+  }
+
+  size_t offset = static_cast<size_t>(currentPos);
+  size_t firstBlock, lastBlock;
+  mozilla::ComputeBlocks(count, offset, &firstBlock, &lastBlock);
+  size_t readSpan = mozilla::GetBlocksAccessSize(firstBlock, lastBlock);
   
+  void* encryptedBlocksBuffer = malloc(readSpan);
+  if (!encryptedBlocksBuffer) {
+    return -1;
+  }
+  memset(encryptedBlocksBuffer, 0, readSpan);
+
+  // Seek to the beginning of the first block
+  off_t blockOffset = firstBlock * mozilla::GetCryptoBlockSize();
+  if (lseek(fd, blockOffset, SEEK_SET) == -1) {
+    free(encryptedBlocksBuffer);
+    return -1;
+  }
+
+  // Read encrypted blocks
+  ssize_t bytesRead = gOriginalRead(fd, encryptedBlocksBuffer, readSpan);
+  if (bytesRead <= 0) {
+    free(encryptedBlocksBuffer);
+    // Restore original position
+    lseek(fd, currentPos, SEEK_SET);
+    return bytesRead;
+  }
+
+  // Allocate buffer for decrypted payload data
+  size_t numBlocks = (lastBlock - firstBlock) + 1;
+  size_t blockPayloadSize = mozilla::GetCryptoBlockPayloadSize();
+  size_t decryptedBufferSize = numBlocks * blockPayloadSize;
+  void* decryptedBlocksBuffer = malloc(decryptedBufferSize);
+  if (!decryptedBlocksBuffer) {
+    free(encryptedBlocksBuffer);
+    lseek(fd, currentPos, SEEK_SET);
+    return -1;
+  }
+
+  // Decrypt each block
+  bool decryptionSuccess = true;
+  for (size_t block = 0; block < numBlocks; block++) {
+    void* encryptedBlock = (void*)(((char*)encryptedBlocksBuffer) + (block * mozilla::GetCryptoBlockSize()));
+    void* decryptedBlock = (void*)(((char*)decryptedBlocksBuffer) + (block * blockPayloadSize));
+
+    size_t decryptedSize = mozilla::AESGCMDecrypt(encryptedBlock, mozilla::GetCryptoBlockSize(), decryptedBlock, blockPayloadSize);
+    if (decryptedSize == 0) {
+      printf_stderr("CryptoIOInterposer: Decryption failed for block %zu\n", block);
+      decryptionSuccess = false;
+      break;
+    }
+  }
+
+  ssize_t result = -1;
+  if (decryptionSuccess) {
+    // Calculate offset within the decrypted buffer
+    size_t offsetInDecryptedBuffer = offset - (firstBlock * blockPayloadSize);
+    void* offsetInDecryptedBlocksBuffer = (void*)(((char*)decryptedBlocksBuffer) + offsetInDecryptedBuffer);
+    
+    // Copy the requested data
+    size_t actualReadSize = std::min(count, decryptedBufferSize - offsetInDecryptedBuffer);
+    memcpy(buf, offsetInDecryptedBlocksBuffer, actualReadSize);
+    
+    // Restore file position to after the read data
+    lseek(fd, currentPos + actualReadSize, SEEK_SET);
+    result = actualReadSize;
+  } else {
+    // Decryption failed, restore position
+    lseek(fd, currentPos, SEEK_SET);
+  }
+
+  free(decryptedBlocksBuffer);
+  free(encryptedBlocksBuffer);
   return result;
 }
 
-// Interposed write function
+// Interposed write function with AES-GCM encryption
 static ssize_t InterposedWrite(int fd, const void* buf, size_t count) {
-  if (isFdTracked(fd)) {
-    printf_stderr("CryptoIOInterposer: Writing %zu bytes to tracked fd %d\n", count, fd);
-    
-    // Create a copy of the buffer for encryption
-    void* encryptedBuf = malloc(count);
-    if (!encryptedBuf) {
-      return -1; // Out of memory
-    }
-    
-    memcpy(encryptedBuf, buf, count);
-    // TODO: Encrypt the data here
-    encrypt(count, encryptedBuf);
-    
-    ssize_t result = gOriginalWrite(fd, encryptedBuf, count);
-    free(encryptedBuf);
-    return result;
+  if (!isFdTracked(fd)) {
+    return gOriginalWrite(fd, buf, count);
   }
-  
-  return gOriginalWrite(fd, buf, count);
-}
 
-// Interposed pread function
-static ssize_t InterposedPread(int fd, void* buf, size_t count, off_t offset) {
-  ssize_t result = gOriginalPread(fd, buf, count, offset);
-  
-  if (result > 0 && isFdTracked(fd)) {
-    printf_stderr("CryptoIOInterposer: Pread %zd bytes from tracked fd %d at offset %lld\n", 
-                  result, fd, (long long)offset);
-    // TODO: Decrypt the data here
-    decrypt(result, buf);
+  printf_stderr("CryptoIOInterposer: Encrypted write %zu bytes to tracked fd %d\n", count, fd);
+
+  // Get current file position for block calculation
+  off_t currentPos = lseek(fd, 0, SEEK_CUR);
+  if (currentPos == -1) {
+    return gOriginalWrite(fd, buf, count);  // Fall back to regular write
   }
+
+  size_t offset = static_cast<size_t>(currentPos);
+  size_t firstBlock, lastBlock;
+  mozilla::ComputeBlocks(count, offset, &firstBlock, &lastBlock);
+  size_t writeSpan = mozilla::GetBlocksAccessSize(firstBlock, lastBlock);
   
+  void* encryptedBlocksBuffer = malloc(writeSpan);
+  if (!encryptedBlocksBuffer) {
+    return -1;
+  }
+  memset(encryptedBlocksBuffer, 0, writeSpan);
+
+  // Allocate buffer for decrypted payload data
+  size_t numBlocks = (lastBlock - firstBlock) + 1;
+  size_t blockPayloadSize = mozilla::GetCryptoBlockPayloadSize();
+  size_t decryptedBufferSize = numBlocks * blockPayloadSize;
+  void* decryptedBlocksBuffer = malloc(decryptedBufferSize);
+  if (!decryptedBlocksBuffer) {
+    free(encryptedBlocksBuffer);
+    return -1;
+  }
+  memset(decryptedBlocksBuffer, 0, decryptedBufferSize);
+
+  // Seek to the beginning of the first block
+  off_t blockOffset = firstBlock * mozilla::GetCryptoBlockSize();
+  if (lseek(fd, blockOffset, SEEK_SET) == -1) {
+    free(encryptedBlocksBuffer);
+    free(decryptedBlocksBuffer);
+    return -1;
+  }
+
+  // Read and decrypt existing encrypted blocks if they exist
+  ssize_t bytesRead = gOriginalRead(fd, encryptedBlocksBuffer, writeSpan);
+  if (bytesRead > 0) {
+    // Decrypt each existing block
+    for (size_t block = 0; block < numBlocks && (block * mozilla::GetCryptoBlockSize()) < static_cast<size_t>(bytesRead); block++) {
+      void* encryptedBlock = (void*)(((char*)encryptedBlocksBuffer) + (block * mozilla::GetCryptoBlockSize()));
+      void* decryptedBlock = (void*)(((char*)decryptedBlocksBuffer) + (block * blockPayloadSize));
+
+      // Try to decrypt - it's okay if it fails for new/empty blocks
+      mozilla::AESGCMDecrypt(encryptedBlock, mozilla::GetCryptoBlockSize(), decryptedBlock, blockPayloadSize);
+    }
+  }
+
+  // Where new data goes into decrypted buffer
+  size_t offsetInDecryptedBuffer = offset - (firstBlock * blockPayloadSize);
+  void* offsetInDecryptedBlocksBuffer = (void*)(((char*)decryptedBlocksBuffer) + offsetInDecryptedBuffer);
+
+  // Copy new data into decrypted buffer
+  memcpy(offsetInDecryptedBlocksBuffer, buf, count);
+
+  // Encrypt blocks back
+  for (size_t block = 0; block < numBlocks; block++) {
+    void* decryptedBlock = (void*)(((char*)decryptedBlocksBuffer) + (block * blockPayloadSize));
+    void* encryptedBlock = (void*)(((char*)encryptedBlocksBuffer) + (block * mozilla::GetCryptoBlockSize()));
+
+    if (mozilla::AESGCMEncrypt(decryptedBlock, blockPayloadSize, encryptedBlock, mozilla::GetCryptoBlockSize()) == 0) {
+      // Encryption failed - this is a serious error
+      printf_stderr("CryptoIOInterposer: Encryption failed for block %zu\n", block);
+      free(decryptedBlocksBuffer);
+      free(encryptedBlocksBuffer);
+      lseek(fd, currentPos, SEEK_SET);
+      return -1;
+    }
+  }
+
+  // Seek back to block start for writing
+  if (lseek(fd, blockOffset, SEEK_SET) == -1) {
+    free(decryptedBlocksBuffer);
+    free(encryptedBlocksBuffer);
+    return -1;
+  }
+
+  // Write encrypted blocks
+  ssize_t result = gOriginalWrite(fd, encryptedBlocksBuffer, writeSpan);
+  
+  // Restore file position to after the written data
+  if (result > 0) {
+    lseek(fd, currentPos + count, SEEK_SET);
+    result = count;  // Return the original request size, not the encrypted size
+  } else {
+    lseek(fd, currentPos, SEEK_SET);
+  }
+
+  free(decryptedBlocksBuffer);
+  free(encryptedBlocksBuffer);
   return result;
 }
 
-// Interposed pwrite function
-static ssize_t InterposedPwrite(int fd, const void* buf, size_t count, off_t offset) {
-  if (isFdTracked(fd)) {
-    printf_stderr("CryptoIOInterposer: Pwriting %zu bytes to tracked fd %d at offset %lld\n", 
-                  count, fd, (long long)offset);
-    
-    // Create a copy of the buffer for encryption
-    void* encryptedBuf = malloc(count);
-    if (!encryptedBuf) {
-      return -1; // Out of memory
-    }
-    
-    memcpy(encryptedBuf, buf, count);
-    // TODO: Encrypt the data here  
-    encrypt(count, encryptedBuf);
-    
-    ssize_t result = gOriginalPwrite(fd, encryptedBuf, count, offset);
-    free(encryptedBuf);
-    return result;
+// Interposed pread function with AES-GCM decryption
+static ssize_t InterposedPread(int fd, void* buf, size_t count, off_t offset) {
+  if (!isFdTracked(fd)) {
+    return gOriginalPread(fd, buf, count, offset);
   }
+
+  printf_stderr("CryptoIOInterposer: Encrypted pread %zu bytes from tracked fd %d at offset %lld\n", 
+                count, fd, (long long)offset);
+
+  size_t firstBlock, lastBlock;
+  mozilla::ComputeBlocks(count, offset, &firstBlock, &lastBlock);
+  size_t readSpan = mozilla::GetBlocksAccessSize(firstBlock, lastBlock);
   
-  return gOriginalPwrite(fd, buf, count, offset);
+  void* encryptedBlocksBuffer = malloc(readSpan);
+  if (!encryptedBlocksBuffer) {
+    return -1;
+  }
+  memset(encryptedBlocksBuffer, 0, readSpan);
+
+  // Read encrypted blocks from the calculated block offset
+  off_t blockOffset = firstBlock * mozilla::GetCryptoBlockSize();
+  ssize_t bytesRead = gOriginalPread(fd, encryptedBlocksBuffer, readSpan, blockOffset);
+  if (bytesRead <= 0) {
+    free(encryptedBlocksBuffer);
+    return bytesRead;
+  }
+
+  // Allocate buffer for decrypted payload data
+  size_t numBlocks = (lastBlock - firstBlock) + 1;
+  size_t blockPayloadSize = mozilla::GetCryptoBlockPayloadSize();
+  size_t decryptedBufferSize = numBlocks * blockPayloadSize;
+  void* decryptedBlocksBuffer = malloc(decryptedBufferSize);
+  if (!decryptedBlocksBuffer) {
+    free(encryptedBlocksBuffer);
+    return -1;
+  }
+
+  // Decrypt each block
+  bool decryptionSuccess = true;
+  for (size_t block = 0; block < numBlocks; block++) {
+    void* encryptedBlock = (void*)(((char*)encryptedBlocksBuffer) + (block * mozilla::GetCryptoBlockSize()));
+    void* decryptedBlock = (void*)(((char*)decryptedBlocksBuffer) + (block * blockPayloadSize));
+
+    size_t decryptedSize = mozilla::AESGCMDecrypt(encryptedBlock, mozilla::GetCryptoBlockSize(), decryptedBlock, blockPayloadSize);
+    if (decryptedSize == 0) {
+      printf_stderr("CryptoIOInterposer: Pread decryption failed for block %zu\n", block);
+      decryptionSuccess = false;
+      break;
+    }
+  }
+
+  ssize_t result = -1;
+  if (decryptionSuccess) {
+    // Calculate offset within the decrypted buffer
+    size_t offsetInDecryptedBuffer = offset - (firstBlock * blockPayloadSize);
+    void* offsetInDecryptedBlocksBuffer = (void*)(((char*)decryptedBlocksBuffer) + offsetInDecryptedBuffer);
+    
+    // Copy the requested data
+    size_t actualReadSize = std::min(count, decryptedBufferSize - offsetInDecryptedBuffer);
+    memcpy(buf, offsetInDecryptedBlocksBuffer, actualReadSize);
+    result = actualReadSize;
+  }
+
+  free(decryptedBlocksBuffer);
+  free(encryptedBlocksBuffer);
+  return result;
 }
 
-// Structure to hold function interception data
+// Interposed pwrite function with AES-GCM encryption
+static ssize_t InterposedPwrite(int fd, const void* buf, size_t count, off_t offset) {
+  if (!isFdTracked(fd)) {
+    return gOriginalPwrite(fd, buf, count, offset);
+  }
+
+  printf_stderr("CryptoIOInterposer: Encrypted pwrite %zu bytes to tracked fd %d at offset %lld\n", 
+                count, fd, (long long)offset);
+
+  size_t firstBlock, lastBlock;
+  mozilla::ComputeBlocks(count, offset, &firstBlock, &lastBlock);
+  size_t writeSpan = mozilla::GetBlocksAccessSize(firstBlock, lastBlock);
+  
+  void* encryptedBlocksBuffer = malloc(writeSpan);
+  if (!encryptedBlocksBuffer) {
+    return -1;
+  }
+  memset(encryptedBlocksBuffer, 0, writeSpan);
+
+  // Allocate buffer for decrypted payload data
+  size_t numBlocks = (lastBlock - firstBlock) + 1;
+  size_t blockPayloadSize = mozilla::GetCryptoBlockPayloadSize();
+  size_t decryptedBufferSize = numBlocks * blockPayloadSize;
+  void* decryptedBlocksBuffer = malloc(decryptedBufferSize);
+  if (!decryptedBlocksBuffer) {
+    free(encryptedBlocksBuffer);
+    return -1;
+  }
+  memset(decryptedBlocksBuffer, 0, decryptedBufferSize);
+
+  // Read and decrypt existing encrypted blocks if they exist
+  off_t blockOffset = firstBlock * mozilla::GetCryptoBlockSize();
+  ssize_t bytesRead = gOriginalPread(fd, encryptedBlocksBuffer, writeSpan, blockOffset);
+  if (bytesRead > 0) {
+    // Decrypt each existing block
+    for (size_t block = 0; block < numBlocks && (block * mozilla::GetCryptoBlockSize()) < static_cast<size_t>(bytesRead); block++) {
+      void* encryptedBlock = (void*)(((char*)encryptedBlocksBuffer) + (block * mozilla::GetCryptoBlockSize()));
+      void* decryptedBlock = (void*)(((char*)decryptedBlocksBuffer) + (block * blockPayloadSize));
+
+      // Try to decrypt - it's okay if it fails for new/empty blocks
+      mozilla::AESGCMDecrypt(encryptedBlock, mozilla::GetCryptoBlockSize(), decryptedBlock, blockPayloadSize);
+    }
+  }
+
+  // Where new data goes into decrypted buffer
+  size_t offsetInDecryptedBuffer = offset - (firstBlock * blockPayloadSize);
+  void* offsetInDecryptedBlocksBuffer = (void*)(((char*)decryptedBlocksBuffer) + offsetInDecryptedBuffer);
+
+  // Copy new data into decrypted buffer
+  memcpy(offsetInDecryptedBlocksBuffer, buf, count);
+
+  // Encrypt blocks back
+  for (size_t block = 0; block < numBlocks; block++) {
+    void* decryptedBlock = (void*)(((char*)decryptedBlocksBuffer) + (block * blockPayloadSize));
+    void* encryptedBlock = (void*)(((char*)encryptedBlocksBuffer) + (block * mozilla::GetCryptoBlockSize()));
+
+    if (mozilla::AESGCMEncrypt(decryptedBlock, blockPayloadSize, encryptedBlock, mozilla::GetCryptoBlockSize()) == 0) {
+      // Encryption failed - this is a serious error
+      printf_stderr("CryptoIOInterposer: Pwrite encryption failed for block %zu\n", block);
+      free(decryptedBlocksBuffer);
+      free(encryptedBlocksBuffer);
+      return -1;
+    }
+  }
+
+  // Write encrypted blocks
+  ssize_t result = gOriginalPwrite(fd, encryptedBlocksBuffer, writeSpan, blockOffset);
+  
+  if (result > 0) {
+    result = count;  // Return the original request size, not the encrypted size
+  }
+
+  free(decryptedBlocksBuffer);
+  free(encryptedBlocksBuffer);
+  return result;
+}
+
+#ifndef __aarch64__
+// Structure to hold function interception data (x64 only)
 struct FuncData {
   const char* Name;
   void* Wrapper;
   void* Buffer;
 };
 
-// Define function data for system calls we want to intercept
+// Define function data for system calls we want to intercept (x64 only)
 FuncData open_data = {"open", (void*)InterposedOpen, nullptr};
 FuncData close_data = {"close", (void*)InterposedClose, nullptr};
 FuncData read_data = {"read", (void*)InterposedRead, nullptr};
@@ -254,6 +502,7 @@ FuncData* Functions[] = {
 };
 
 const int NumFunctions = sizeof(Functions) / sizeof(Functions[0]);
+#endif // !__aarch64__
 
 #ifdef __aarch64__
 /*************************** ARM64 Interposition ***************************/
@@ -344,6 +593,14 @@ void InitCryptoIOInterposer() {
     printf_stderr("CryptoIOInterposer: Already initialized, skipping\n");
     return;
   }
+
+  // Initialize AES key for encryption (NSS should already be initialized)
+  if (!mozilla::InitializeAESKey()) {
+    printf_stderr("CryptoIOInterposer: Failed to initialize AES key, crypto interposing disabled\n");
+    // If AES initialization fails, don't enable crypto interposing
+    return;
+  }
+  
   sIOCryptoed = true;
 
   printf_stderr("CryptoIOInterposer: Initializing macOS crypto I/O interposer\n");
@@ -412,43 +669,13 @@ void InitCryptoIOInterposer() {
 #endif
 
   printf_stderr("CryptoIOInterposer: macOS crypto I/O interposer initialized\n");
-
-  // Test the encrypt/decrypt functions regardless of architecture (for demonstration)
-  printf_stderr("CryptoIOInterposer: Testing encrypt/decrypt functions...\n");
-  char testData[] = "Hello, this is test data for encryption!";
-  printf_stderr("CryptoIOInterposer: About to call encrypt()\n");
-  encrypt(strlen(testData), testData);
-  printf_stderr("CryptoIOInterposer: About to call decrypt()\n"); 
-  decrypt(strlen(testData), testData);
-  printf_stderr("CryptoIOInterposer: Encrypt/decrypt test completed\n");
-
-#ifdef __aarch64__
-  // ARM64-specific test: Test the interposition mechanism
-  printf_stderr("CryptoIOInterposer: Running ARM64 interposition test...\n");
-  
-  // Simulate tracking a fake file descriptor
-  nsString testFileName;
-  testFileName.AssignLiteral("test-file.db");
-  fdHandlesOfInterest[999] = testFileName;
-  printf_stderr("CryptoIOInterposer: Simulated tracking fd 999 for test-file.db\n");
-  
-  // Test that we have valid function pointers
-  if (gOriginalOpen && gOriginalClose && gOriginalRead && gOriginalWrite && 
-      gOriginalPread && gOriginalPwrite) {
-    printf_stderr("CryptoIOInterposer: ARM64 - All system function pointers acquired successfully\n");
-    printf_stderr("CryptoIOInterposer: ARM64 - Interposition is active and ready to intercept I/O\n");
-  } else {
-    printf_stderr("CryptoIOInterposer: ARM64 - Warning: Some function pointers missing\n");
-  }
-  
-  // Clean up test data
-  fdHandlesOfInterest.erase(999);
-  printf_stderr("CryptoIOInterposer: ARM64 interposition test completed\n");
-#endif
 }
 
 void ClearCryptoIOInterposer() {
   if (sIOCryptoed) {
+    // Clean up AES key using shared NSS function
+    mozilla::CleanupAESKey();
+
     sIOCryptoed = false;
     fdHandlesOfInterest.clear();
     printf_stderr("CryptoIOInterposer: macOS crypto I/O interposer cleared\n");

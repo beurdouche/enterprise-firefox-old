@@ -157,21 +157,6 @@ void trackFileHandleIfUnderProfile(HANDLE aFileHandle, POBJECT_ATTRIBUTES aObjec
   }
 }
 
-// ROT13
-void encrypt(ULONG bytes, void* buffer) {
-  char* buf = (char*)buffer;
-  for (ULONG i = 0; i < bytes; ++i) {
-    char n_c = ((char*)(buffer))[i] - 13;
-    buf[i] = n_c;
-  }
-}
-
-void decrypt(ULONG bytes, void* buffer) {
-  for (ULONG i = 0; i < bytes; ++i) {
-    char n_c = ((char*)(buffer))[i] + 13;
-    ((char*)buffer)[i] = n_c;
-  }
-}
 
 /*************************** IO Interposing Methods ***************************/
 
@@ -249,10 +234,10 @@ static NTSTATUS NTAPI InterposedNtClose(HANDLE aFileHandle) {
   return realStatus;
 }
 
-#define BLOCK_SIZE 128
+
 
 /**
- * get the blocks to read/write, based on BLOCK_SIZE
+ * get the blocks to read/write, based on mozilla::GetCryptoBlockSize()
  *
  * returns first/last blocks (included) to read/write from
  *
@@ -262,7 +247,7 @@ static NTSTATUS NTAPI InterposedNtClose(HANDLE aFileHandle) {
  *
 #define GET_BLOCKS(f, l, ef, el) { \
     printf("read %d@%d, expect to read from blocks (%d, %d)\n", f, l, ef, el); \
-    size_t first, last; compute_blocks(f, l, &first, &last); \
+    size_t first, last; mozilla::ComputeBlocks(f, l, &first, &last); \
     assert(first == ef); assert(last == el);
 }
 
@@ -282,18 +267,7 @@ static NTSTATUS NTAPI InterposedNtClose(HANDLE aFileHandle) {
     GET_BLOCKS(2,      127,    0,              1);
 
  **/
-void compute_blocks(size_t aLength, size_t aOffset, size_t* first, size_t* last)
-{
-    size_t firstBlock = std::floor((double)aOffset / (double)BLOCK_SIZE);
-    size_t lastBlock  = std::floor(((double)aOffset + (double)aLength - 1.0) / (double)BLOCK_SIZE);
-
-    *first = firstBlock;
-    *last = lastBlock;
-}
-
-size_t blocks_access_size(size_t first, size_t last) {
-  return ((last - first) + 1) * BLOCK_SIZE;
-}
+// Block computation functions are now in shared CryptoIOInterposerNSS.cpp
 
 static NTSTATUS NTAPI InterposedNtReadFile(HANDLE aFileHandle, HANDLE aEvent,
                                            PIO_APC_ROUTINE aApc, PVOID aApcCtx,
@@ -315,29 +289,49 @@ static NTSTATUS NTAPI InterposedNtReadFile(HANDLE aFileHandle, HANDLE aEvent,
       ULONG realLength = aIoStatus->Information;
       size_t offset = aOffset ? aOffset->QuadPart : 0;
       size_t firstBlock = 0, lastBlock = 0;
-      compute_blocks(realLength, offset, &firstBlock, &lastBlock);
-      size_t readSpan = blocks_access_size(firstBlock, lastBlock);
+      mozilla::ComputeBlocks(realLength, offset, &firstBlock, &lastBlock);
+      size_t readSpan = mozilla::GetBlocksAccessSize(firstBlock, lastBlock);
       void* encryptedBlocksBuffer = (void*)malloc(sizeof(char) * readSpan);
       memset(encryptedBlocksBuffer, '0', readSpan);
       IO_STATUS_BLOCK encryptedIoStatus;
-      LARGE_INTEGER encryptedOffset = { .QuadPart = static_cast<LONGLONG>(firstBlock * BLOCK_SIZE) };
+      LARGE_INTEGER encryptedOffset = { .QuadPart = static_cast<LONGLONG>(firstBlock * mozilla::GetCryptoBlockSize()) };
 
       NTSTATUS encryptedBlocksStatus = gOriginalNtReadFile(aFileHandle, nullptr, nullptr, nullptr, &encryptedIoStatus, encryptedBlocksBuffer, readSpan, &encryptedOffset, nullptr);
       if (NT_SUCCESS(encryptedBlocksStatus)) {
-        for (size_t block = 0; block < (lastBlock - firstBlock); block++) {
-          decrypt(BLOCK_SIZE, (void*)(((char*)encryptedBlocksBuffer) + (block * BLOCK_SIZE)));
+        // Allocate buffer for decrypted data
+        size_t numBlocks = (lastBlock - firstBlock) + 1;
+        size_t blockPayloadSize = mozilla::GetCryptoBlockPayloadSize();
+        size_t decryptedBufferSize = numBlocks * blockPayloadSize;
+        void* decryptedBlocksBuffer = malloc(decryptedBufferSize);
+        if (!decryptedBlocksBuffer) {
+          free(encryptedBlocksBuffer);
+          return realStatus;
         }
-        void* decryptedBlocksBuffer = encryptedBlocksBuffer;
-        void* offsetInDecryptedBlocksBuffer = (void*)(((char*)decryptedBlocksBuffer) + (offset - BLOCK_SIZE * firstBlock));
-        // printf_stderr("%s: %s => encryptedBlocksBuffer=%p offsetInBuffer=%zu\n", "NtReadFile", filename, encryptedBlocksBuffer, (offset - BLOCK_SIZE * firstBlock));
-        // int same = memcmp(aBuffer, offsetInDecryptedBlocksBuffer, realLength);
-        // printf_stderr("%s: %s(%lu @ %zu) => memcmp(%p, %p, %lu)=%d == %s\n", "NtReadFile", filename, aLength, offset, aBuffer, offsetInDecryptedBlocksBuffer, realLength, same, same == 0 ? "IDENTICAL" : "DIFFERENT");
-        // printf_stderr("%s: %s(%lu @ %zu) => memcpy(%p, %p, %lu)\n", "NtReadFile", filename, aLength, offset, aBuffer, offsetInDecryptedBlocksBuffer, realLength);
-        memcpy(aBuffer, offsetInDecryptedBlocksBuffer, realLength);
-        /* } else {
-          printf_stderr("%s: %s (%lu@%lld) == [%zu; %zu] => %zu\n", "NtReadFile", NS_ConvertUTF16toUTF8(handlesOfInterest[aFileHandle]).get(), aLength, offset, firstBlock, lastBlock, blocks_access_size(firstBlock, lastBlock));
-          printf_stderr("%s: %s readSpan=%zu offset=%zu readBytes=%lld ==> %s\n", "ENCRYPTED gOriginalNtReadFile", NS_ConvertUTF16toUTF8(handlesOfInterest[aFileHandle]).get(), readSpan, firstBlock * BLOCK_SIZE, encryptedIoStatus.Information, NT_SUCCESS(encryptedBlocksStatus) ? "SUCCESS" : "FAILURE");
-        */
+
+        // Decrypt each block using NSS
+        bool decryptionSuccess = true;
+        for (size_t block = 0; block < numBlocks; block++) {
+          void* encryptedBlock = (void*)(((char*)encryptedBlocksBuffer) + (block * mozilla::GetCryptoBlockSize()));
+          void* decryptedBlock = (void*)(((char*)decryptedBlocksBuffer) + (block * blockPayloadSize));
+
+          size_t decryptedSize = mozilla::AESGCMDecrypt(encryptedBlock, mozilla::GetCryptoBlockSize(), decryptedBlock, blockPayloadSize);
+          if (decryptedSize == 0) {
+            decryptionSuccess = false;
+            break;
+          }
+        }
+
+        if (decryptionSuccess) {
+          // Calculate offset within the decrypted buffer
+          size_t offsetInDecryptedBuffer = offset - (firstBlock * blockPayloadSize);
+          void* offsetInDecryptedBlocksBuffer = (void*)(((char*)decryptedBlocksBuffer) + offsetInDecryptedBuffer);
+          
+          // Copy the requested data
+          size_t actualReadSize = std::min((size_t)realLength, decryptedBufferSize - offsetInDecryptedBuffer);
+          memcpy(aBuffer, offsetInDecryptedBlocksBuffer, actualReadSize);
+        }
+
+        free(decryptedBlocksBuffer);
       }
       free(encryptedBlocksBuffer);
       // printf_stderr("%s: %s aLength=%lu aIoStatus = { .Status = %08lx, .Information=%lld } realStatus=%08lx ; encryptedIoStatus = { .Status = %08lx, .Information=%lld } encryptedBlocksStatus=%08lx\n", "NtReadFile", filename, aLength, aIoStatus->Status, aIoStatus->Information, realStatus, encryptedIoStatus.Status, encryptedIoStatus.Information, encryptedBlocksStatus);
@@ -385,35 +379,57 @@ static NTSTATUS NTAPI InterposedNtWriteFile(HANDLE aFileHandle, HANDLE aEvent,
 
       size_t offset = aOffset ? aOffset->QuadPart : 0;
       size_t firstBlock = 0, lastBlock = 0;
-      compute_blocks(aLength, offset, &firstBlock, &lastBlock);
-      size_t writeSpan = blocks_access_size(firstBlock, lastBlock);
+      mozilla::ComputeBlocks(aLength, offset, &firstBlock, &lastBlock);
+      size_t writeSpan = mozilla::GetBlocksAccessSize(firstBlock, lastBlock);
       void* encryptedBlocksBuffer = (void*)malloc(sizeof(char) * writeSpan);
       memset(encryptedBlocksBuffer, 0x42, writeSpan);
       IO_STATUS_BLOCK encryptedIoStatus;
-      LARGE_INTEGER encryptedOffset = { .QuadPart = static_cast<LONGLONG>(firstBlock * BLOCK_SIZE) };
+      LARGE_INTEGER encryptedOffset = { .QuadPart = static_cast<LONGLONG>(firstBlock * mozilla::GetCryptoBlockSize()) };
 
-      // read the encrypted existing data that may exist
+      // Allocate buffer for decrypted payload data
+      size_t numBlocks = (lastBlock - firstBlock) + 1;
+      size_t blockPayloadSize = mozilla::GetCryptoBlockPayloadSize();
+      size_t decryptedBufferSize = numBlocks * blockPayloadSize;
+      void* decryptedBlocksBuffer = malloc(decryptedBufferSize);
+      if (!decryptedBlocksBuffer) {
+        free(encryptedBlocksBuffer);
+        return gOriginalNtWriteFile(aFileHandle, aEvent, aApc, aApcCtx, aIoStatus, aBuffer, aLength, aOffset, aKey);
+      }
+      memset(decryptedBlocksBuffer, 0, decryptedBufferSize);
+
+      // Read and decrypt existing encrypted blocks if they exist
       NTSTATUS encryptedBlocksStatus = gOriginalNtReadFile(aFileHandle, nullptr, nullptr, nullptr, &encryptedIoStatus, encryptedBlocksBuffer, writeSpan, &encryptedOffset, nullptr);
       if (NT_SUCCESS(encryptedBlocksStatus)) {
-        // decrypt blocks
-        for (size_t block = 0; block < (lastBlock - firstBlock); block++) {
-          decrypt(BLOCK_SIZE, (void*)(((char*)encryptedBlocksBuffer) + (block * BLOCK_SIZE)));
+        // Decrypt each existing block using NSS
+        for (size_t block = 0; block < numBlocks && (block * mozilla::GetCryptoBlockSize()) < static_cast<size_t>(encryptedIoStatus.Information); block++) {
+          void* encryptedBlock = (void*)(((char*)encryptedBlocksBuffer) + (block * mozilla::GetCryptoBlockSize()));
+          void* decryptedBlock = (void*)(((char*)decryptedBlocksBuffer) + (block * blockPayloadSize));
+
+          // Try to decrypt - it's okay if it fails for new/empty blocks
+          mozilla::AESGCMDecrypt(encryptedBlock, mozilla::GetCryptoBlockSize(), decryptedBlock, blockPayloadSize);
         }
       }
 
-      void* decryptedBlocksBuffer = encryptedBlocksBuffer;
+      // Where new data goes into decrypted buffer
+      size_t offsetInDecryptedBuffer = offset - (firstBlock * blockPayloadSize);
+      void* offsetInDecryptedBlocksBuffer = (void*)(((char*)decryptedBlocksBuffer) + offsetInDecryptedBuffer);
 
-      // where new data goes into decrypted buffer
-      void* offsetInDecryptedBlocksBuffer = (void*)(((char*)decryptedBlocksBuffer) + (offset - BLOCK_SIZE * firstBlock));
-
-      // copy new data in decrypted buffer
+      // Copy new data into decrypted buffer
       memcpy(offsetInDecryptedBlocksBuffer, aBuffer, aLength);
 
-      // encrypt back blocks
-      for (size_t block = 0; block < (lastBlock - firstBlock); block++) {
-        encrypt(BLOCK_SIZE, (void*)(((char*)decryptedBlocksBuffer) + (block * BLOCK_SIZE)));
+      // Encrypt blocks back using NSS
+      for (size_t block = 0; block < numBlocks; block++) {
+        void* decryptedBlock = (void*)(((char*)decryptedBlocksBuffer) + (block * blockPayloadSize));
+        void* encryptedBlock = (void*)(((char*)encryptedBlocksBuffer) + (block * mozilla::GetCryptoBlockSize()));
+
+        if (mozilla::AESGCMEncrypt(decryptedBlock, blockPayloadSize, encryptedBlock, mozilla::GetCryptoBlockSize()) == 0) {
+          // Encryption failed - this is a serious error
+          free(decryptedBlocksBuffer);
+          free(encryptedBlocksBuffer);
+          return STATUS_UNSUCCESSFUL;
+        }
       }
-      void* reEncryptedBlocksBuffer = decryptedBlocksBuffer;
+      void* reEncryptedBlocksBuffer = encryptedBlocksBuffer;
 
       // aIoStatus will report more write than requested, problem???
       NTSTATUS realStatus = gOriginalNtWriteFile(aFileHandle, aEvent, aApc, aApcCtx, aIoStatus, reEncryptedBlocksBuffer, writeSpan, &encryptedOffset, aKey);
@@ -425,6 +441,7 @@ static NTSTATUS NTAPI InterposedNtWriteFile(HANDLE aFileHandle, HANDLE aEvent,
 
       // printf_stderr("%s: %s aLength=%lu writeSpan=%zu aIoStatus = { .Status = %08lx, .Information=%lld } realStatus=%08lx ; encryptedIoStatus = { .Status = %08lx, .Information=%lld } encryptedBlocksStatus=%08lx\n", "NtWriteFile READ SUCCESS", filename, aLength, writeSpan, aIoStatus->Status, aIoStatus->Information, realStatus, encryptedIoStatus.Status, encryptedIoStatus.Information, encryptedBlocksStatus);
 
+      free(decryptedBlocksBuffer);
       free(encryptedBlocksBuffer);
       return realStatus;
   } else {
@@ -480,6 +497,13 @@ void InitCryptoIOInterposer() {
   if (sIOCryptoed) {
     return;
   }
+
+  // Initialize AES key for encryption (NSS should already be initialized)
+  if (!mozilla::InitializeAESKey()) {
+    // If AES initialization fails, don't enable crypto interposing
+    return;
+  }
+
   sIOCryptoed = true;
 
   // Initialize dll interceptor and add hooks
@@ -503,6 +527,9 @@ void InitCryptoIOInterposer() {
 void ClearCryptoIOInterposer() {
   MOZ_ASSERT(false, "Never called! See bug 1647107");
   if (sIOCryptoed) {
+    // Clean up AES key using shared NSS function
+    mozilla::CleanupAESKey();
+
     // Destroy the DLL interceptor
     sIOCryptoed = false;
     sNtDllInterceptor.Clear();

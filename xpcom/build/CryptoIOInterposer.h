@@ -44,6 +44,19 @@ void OnlyReportDirtyWrites();
  */
 void ClearCryptoIOInterposer();
 
+// Shared NSS-based AES-GCM encryption functions
+uint32_t GetAESGCMOverhead();
+bool InitializeAESKey();
+void CleanupAESKey();
+size_t AESGCMEncrypt(const void* plaintext, size_t inputBytes, void* output, size_t maxOutputBytes);
+size_t AESGCMDecrypt(const void* input, size_t inputBytes, void* plaintext, size_t maxPlaintextBytes);
+
+// Shared block computation functions for encrypted I/O
+size_t GetCryptoBlockSize();
+size_t GetCryptoBlockPayloadSize();
+void ComputeBlocks(size_t aLength, size_t aOffset, size_t* aFirstBlock, size_t* aLastBlock);
+size_t GetBlocksAccessSize(size_t aFirstBlock, size_t aLastBlock);
+
 }  // namespace mozilla
 #  endif /* __cplusplus */
 
