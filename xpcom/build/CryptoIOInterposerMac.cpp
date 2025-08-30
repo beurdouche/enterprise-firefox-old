@@ -7,6 +7,16 @@
 // Only compile this file on macOS when XP_MACOSX is defined
 #if defined(XP_MACOSX)
 
+// To enable crypto IO interposition on ARM64 (which has performance overhead),
+// define MOZ_ENABLE_PROFILE_ENCRYPTION_INTERPOSER at build time.
+// When undefined, the interposition is completely disabled for better performance.
+//
+// This can be set via environment variable or build configuration:
+// export CPPFLAGS="$CPPFLAGS -DMOZ_ENABLE_PROFILE_ENCRYPTION_INTERPOSER"
+//
+// Note: x64 builds use mach_override which is controlled at runtime,
+// so this macro only affects ARM64 builds.
+
 #include "CryptoIOInterposer.h"
 
 #include <stdio.h>
@@ -113,6 +123,11 @@ static int InterposedOpen(const char* pathname, int flags, ...) {
     va_end(args);
   }
 
+  // Early exit if crypto interposing is not enabled
+  if (!sIOCryptoed) {
+    return gOriginalOpen(pathname, flags, mode);
+  }
+
   // Call original open
   int fd = gOriginalOpen(pathname, flags, mode);
   
@@ -121,8 +136,7 @@ static int InterposedOpen(const char* pathname, int flags, ...) {
     CopyUTF8toUTF16(mozilla::MakeStringSpan(pathname), filename);
     fdHandlesOfInterest[fd] = filename;
     
-    // Debug output (can be removed later)
-    printf_stderr("CryptoIOInterposer: Tracking fd %d for file %s\n", fd, pathname);
+    printf_stderr("CryptoIOInterposer: Now tracking file descriptor %d for: %s\n", fd, pathname);
   }
   
   return fd;
@@ -130,9 +144,16 @@ static int InterposedOpen(const char* pathname, int flags, ...) {
 
 // Interposed close function
 static int InterposedClose(int fd) {
+  // Early exit if crypto interposing is not enabled
+  if (!sIOCryptoed) {
+    return gOriginalClose(fd);
+  }
+
   if (isFdTracked(fd)) {
+    nsString filename = fdHandlesOfInterest[fd];
+    NS_ConvertUTF16toUTF8 filenameUTF8(filename);
     fdHandlesOfInterest.erase(fd);
-    printf_stderr("CryptoIOInterposer: Stopped tracking fd %d\n", fd);
+    printf_stderr("CryptoIOInterposer: Stopped tracking file descriptor %d: %s\n", fd, filenameUTF8.get());
   }
   
   return gOriginalClose(fd);
@@ -142,11 +163,18 @@ static int InterposedClose(int fd) {
 
 // Interposed read function with AES-GCM decryption
 static ssize_t InterposedRead(int fd, void* buf, size_t count) {
+  // Early exit if crypto interposing is not enabled
+  if (!sIOCryptoed) {
+    return gOriginalRead(fd, buf, count);
+  }
+
   if (!isFdTracked(fd)) {
     return gOriginalRead(fd, buf, count);
   }
 
-  printf_stderr("CryptoIOInterposer: Encrypted read %zu bytes from tracked fd %d\n", count, fd);
+  // Get the filename for logging
+  nsString filename = fdHandlesOfInterest[fd];
+  NS_ConvertUTF16toUTF8 filenameUTF8(filename);
 
   // Get current file position for block calculation
   off_t currentPos = lseek(fd, 0, SEEK_CUR);
@@ -157,6 +185,12 @@ static ssize_t InterposedRead(int fd, void* buf, size_t count) {
   size_t offset = static_cast<size_t>(currentPos);
   size_t firstBlock, lastBlock;
   mozilla::ComputeBlocks(count, offset, &firstBlock, &lastBlock);
+  size_t numBlocks = (lastBlock - firstBlock) + 1;
+  
+  printf_stderr("CryptoIOInterposer: DECRYPT READ - File: %s, Size: %zu bytes, Offset: %zu, "
+                "Blocks: %zu-%zu (%zu blocks), Block size: %zu bytes\n", 
+                filenameUTF8.get(), count, offset, firstBlock, lastBlock, numBlocks, 
+                mozilla::GetCryptoBlockSize());
   size_t readSpan = mozilla::GetBlocksAccessSize(firstBlock, lastBlock);
   
   void* encryptedBlocksBuffer = malloc(readSpan);
@@ -182,7 +216,6 @@ static ssize_t InterposedRead(int fd, void* buf, size_t count) {
   }
 
   // Allocate buffer for decrypted payload data
-  size_t numBlocks = (lastBlock - firstBlock) + 1;
   size_t blockPayloadSize = mozilla::GetCryptoBlockPayloadSize();
   size_t decryptedBufferSize = numBlocks * blockPayloadSize;
   void* decryptedBlocksBuffer = malloc(decryptedBufferSize);
@@ -231,11 +264,18 @@ static ssize_t InterposedRead(int fd, void* buf, size_t count) {
 
 // Interposed write function with AES-GCM encryption
 static ssize_t InterposedWrite(int fd, const void* buf, size_t count) {
+  // Early exit if crypto interposing is not enabled
+  if (!sIOCryptoed) {
+    return gOriginalWrite(fd, buf, count);
+  }
+
   if (!isFdTracked(fd)) {
     return gOriginalWrite(fd, buf, count);
   }
 
-  printf_stderr("CryptoIOInterposer: Encrypted write %zu bytes to tracked fd %d\n", count, fd);
+  // Get the filename for logging
+  nsString filename = fdHandlesOfInterest[fd];
+  NS_ConvertUTF16toUTF8 filenameUTF8(filename);
 
   // Get current file position for block calculation
   off_t currentPos = lseek(fd, 0, SEEK_CUR);
@@ -246,6 +286,12 @@ static ssize_t InterposedWrite(int fd, const void* buf, size_t count) {
   size_t offset = static_cast<size_t>(currentPos);
   size_t firstBlock, lastBlock;
   mozilla::ComputeBlocks(count, offset, &firstBlock, &lastBlock);
+  size_t numBlocks = (lastBlock - firstBlock) + 1;
+  
+  printf_stderr("CryptoIOInterposer: ENCRYPT WRITE - File: %s, Size: %zu bytes, Offset: %zu, "
+                "Blocks: %zu-%zu (%zu blocks), Block size: %zu bytes\n", 
+                filenameUTF8.get(), count, offset, firstBlock, lastBlock, numBlocks, 
+                mozilla::GetCryptoBlockSize());
   size_t writeSpan = mozilla::GetBlocksAccessSize(firstBlock, lastBlock);
   
   void* encryptedBlocksBuffer = malloc(writeSpan);
@@ -255,7 +301,6 @@ static ssize_t InterposedWrite(int fd, const void* buf, size_t count) {
   memset(encryptedBlocksBuffer, 0, writeSpan);
 
   // Allocate buffer for decrypted payload data
-  size_t numBlocks = (lastBlock - firstBlock) + 1;
   size_t blockPayloadSize = mozilla::GetCryptoBlockPayloadSize();
   size_t decryptedBufferSize = numBlocks * blockPayloadSize;
   void* decryptedBlocksBuffer = malloc(decryptedBufferSize);
@@ -333,15 +378,27 @@ static ssize_t InterposedWrite(int fd, const void* buf, size_t count) {
 
 // Interposed pread function with AES-GCM decryption
 static ssize_t InterposedPread(int fd, void* buf, size_t count, off_t offset) {
+  // Early exit if crypto interposing is not enabled
+  if (!sIOCryptoed) {
+    return gOriginalPread(fd, buf, count, offset);
+  }
+
   if (!isFdTracked(fd)) {
     return gOriginalPread(fd, buf, count, offset);
   }
 
-  printf_stderr("CryptoIOInterposer: Encrypted pread %zu bytes from tracked fd %d at offset %lld\n", 
-                count, fd, (long long)offset);
+  // Get the filename for logging
+  nsString filename = fdHandlesOfInterest[fd];
+  NS_ConvertUTF16toUTF8 filenameUTF8(filename);
 
   size_t firstBlock, lastBlock;
   mozilla::ComputeBlocks(count, offset, &firstBlock, &lastBlock);
+  size_t numBlocks = (lastBlock - firstBlock) + 1;
+  
+  printf_stderr("CryptoIOInterposer: DECRYPT PREAD - File: %s, Size: %zu bytes, Offset: %lld, "
+                "Blocks: %zu-%zu (%zu blocks), Block size: %zu bytes\n", 
+                filenameUTF8.get(), count, (long long)offset, firstBlock, lastBlock, numBlocks, 
+                mozilla::GetCryptoBlockSize());
   size_t readSpan = mozilla::GetBlocksAccessSize(firstBlock, lastBlock);
   
   void* encryptedBlocksBuffer = malloc(readSpan);
@@ -359,7 +416,6 @@ static ssize_t InterposedPread(int fd, void* buf, size_t count, off_t offset) {
   }
 
   // Allocate buffer for decrypted payload data
-  size_t numBlocks = (lastBlock - firstBlock) + 1;
   size_t blockPayloadSize = mozilla::GetCryptoBlockPayloadSize();
   size_t decryptedBufferSize = numBlocks * blockPayloadSize;
   void* decryptedBlocksBuffer = malloc(decryptedBufferSize);
@@ -401,15 +457,27 @@ static ssize_t InterposedPread(int fd, void* buf, size_t count, off_t offset) {
 
 // Interposed pwrite function with AES-GCM encryption
 static ssize_t InterposedPwrite(int fd, const void* buf, size_t count, off_t offset) {
+  // Early exit if crypto interposing is not enabled
+  if (!sIOCryptoed) {
+    return gOriginalPwrite(fd, buf, count, offset);
+  }
+
   if (!isFdTracked(fd)) {
     return gOriginalPwrite(fd, buf, count, offset);
   }
 
-  printf_stderr("CryptoIOInterposer: Encrypted pwrite %zu bytes to tracked fd %d at offset %lld\n", 
-                count, fd, (long long)offset);
+  // Get the filename for logging
+  nsString filename = fdHandlesOfInterest[fd];
+  NS_ConvertUTF16toUTF8 filenameUTF8(filename);
 
   size_t firstBlock, lastBlock;
   mozilla::ComputeBlocks(count, offset, &firstBlock, &lastBlock);
+  size_t numBlocks = (lastBlock - firstBlock) + 1;
+  
+  printf_stderr("CryptoIOInterposer: ENCRYPT PWRITE - File: %s, Size: %zu bytes, Offset: %lld, "
+                "Blocks: %zu-%zu (%zu blocks), Block size: %zu bytes\n", 
+                filenameUTF8.get(), count, (long long)offset, firstBlock, lastBlock, numBlocks, 
+                mozilla::GetCryptoBlockSize());
   size_t writeSpan = mozilla::GetBlocksAccessSize(firstBlock, lastBlock);
   
   void* encryptedBlocksBuffer = malloc(writeSpan);
@@ -419,10 +487,9 @@ static ssize_t InterposedPwrite(int fd, const void* buf, size_t count, off_t off
   memset(encryptedBlocksBuffer, 0, writeSpan);
 
   // Allocate buffer for decrypted payload data
-  size_t numBlocks = (lastBlock - firstBlock) + 1;
   size_t blockPayloadSize = mozilla::GetCryptoBlockPayloadSize();
   size_t decryptedBufferSize = numBlocks * blockPayloadSize;
-  void* decryptedBlocksBuffer = malloc(decryptedBufferSize);
+   void* decryptedBlocksBuffer = malloc(decryptedBufferSize);
   if (!decryptedBlocksBuffer) {
     free(encryptedBlocksBuffer);
     return -1;
@@ -510,6 +577,10 @@ const int NumFunctions = sizeof(Functions) / sizeof(Functions[0]);
 // ARM64: Use macOS built-in interposition instead of mach_override
 // This automatically replaces system calls when our library is loaded
 
+// Guard interposition with enablement macro to avoid performance overhead
+// when crypto interposition is disabled at build time
+#ifdef MOZ_ENABLE_PROFILE_ENCRYPTION_INTERPOSER
+
 // Original function pointers for ARM64 (we get these via dlsym)
 static open_t gSystemOpen = nullptr;
 static close_t gSystemClose = nullptr;
@@ -517,6 +588,37 @@ static read_t gSystemRead = nullptr;
 static write_t gSystemWrite = nullptr;
 static pread_t gSystemPread = nullptr;
 static pwrite_t gSystemPwrite = nullptr;
+
+// Initialize original function pointers unconditionally for ARM64
+// This is needed because interposition is always active on ARM64
+static bool sOriginalFunctionPointersInitialized = false;
+
+static void InitializeOriginalFunctionPointers() {
+  if (sOriginalFunctionPointersInitialized) return;
+  
+  gSystemOpen = (open_t)dlsym(RTLD_NEXT, "open");
+  gSystemClose = (close_t)dlsym(RTLD_NEXT, "close");
+  gSystemRead = (read_t)dlsym(RTLD_NEXT, "read");
+  gSystemWrite = (write_t)dlsym(RTLD_NEXT, "write");
+  gSystemPread = (pread_t)dlsym(RTLD_NEXT, "pread");
+  gSystemPwrite = (pwrite_t)dlsym(RTLD_NEXT, "pwrite");
+  
+  // Store these in the global pointers that our InterposedXXX functions use
+  gOriginalOpen = gSystemOpen;
+  gOriginalClose = gSystemClose;
+  gOriginalRead = gSystemRead;
+  gOriginalWrite = gSystemWrite;
+  gOriginalPread = gSystemPread;
+  gOriginalPwrite = gSystemPwrite;
+  
+  sOriginalFunctionPointersInitialized = true;
+}
+
+// Constructor to initialize function pointers when library loads
+__attribute__((constructor))
+static void ARM64_InitializeOriginalFunctionPointers() {
+  InitializeOriginalFunctionPointers();
+}
 
 // ARM64 interposed functions (these replace the system calls)
 extern "C" {
@@ -530,26 +632,62 @@ int interposed_open(const char* pathname, int flags, ...) {
     va_end(args);
   }
   
+  // Fast path: if crypto is not enabled, call original directly
+  if (!sIOCryptoed) {
+    return gOriginalOpen(pathname, flags, mode);
+  }
+  
+  // Crypto enabled path
   return InterposedOpen(pathname, flags, mode);
 }
 
 int interposed_close(int fd) {
+  // Fast path: if crypto is not enabled, call original directly
+  if (!sIOCryptoed) {
+    return gOriginalClose(fd);
+  }
+  
+  // Crypto enabled path
   return InterposedClose(fd);
 }
 
 ssize_t interposed_read(int fd, void* buf, size_t count) {
+  // Fast path: if crypto is not enabled, call original directly
+  if (!sIOCryptoed) {
+    return gOriginalRead(fd, buf, count);
+  }
+  
+  // Crypto enabled path
   return InterposedRead(fd, buf, count);
 }
 
 ssize_t interposed_write(int fd, const void* buf, size_t count) {
+  // Fast path: if crypto is not enabled, call original directly
+  if (!sIOCryptoed) {
+    return gOriginalWrite(fd, buf, count);
+  }
+  
+  // Crypto enabled path
   return InterposedWrite(fd, buf, count);
 }
 
 ssize_t interposed_pread(int fd, void* buf, size_t count, off_t offset) {
+  // Fast path: if crypto is not enabled, call original directly
+  if (!sIOCryptoed) {
+    return gOriginalPread(fd, buf, count, offset);
+  }
+  
+  // Crypto enabled path
   return InterposedPread(fd, buf, count, offset);
 }
 
 ssize_t interposed_pwrite(int fd, const void* buf, size_t count, off_t offset) {
+  // Fast path: if crypto is not enabled, call original directly
+  if (!sIOCryptoed) {
+    return gOriginalPwrite(fd, buf, count, offset);
+  }
+  
+  // Crypto enabled path
   return InterposedPwrite(fd, buf, count, offset);
 }
 
@@ -572,6 +710,16 @@ INTERPOSE_FUNCTION(interposed_read, read);
 INTERPOSE_FUNCTION(interposed_write, write);
 INTERPOSE_FUNCTION(interposed_pread, pread);
 INTERPOSE_FUNCTION(interposed_pwrite, pwrite);
+
+#else // !MOZ_ENABLE_PROFILE_ENCRYPTION_INTERPOSER
+
+// When interposition is disabled at build time, provide no-op initialization
+// This ensures the Init/Clear functions work but no actual interposition occurs
+static void InitializeOriginalFunctionPointers() {
+  // No-op: Original system calls will be used directly
+}
+
+#endif // MOZ_ENABLE_PROFILE_ENCRYPTION_INTERPOSER
 
 #endif // __aarch64__
 
@@ -613,26 +761,15 @@ void InitCryptoIOInterposer() {
                 );
 
 #ifdef __aarch64__
-  // ARM64: Use built-in interposition - get original function pointers
-  printf_stderr("CryptoIOInterposer: ARM64 - Setting up interposition (automatic)\n");
-  
-  // Get original function pointers for ARM64 interposed functions to call
-  gSystemOpen = (open_t)dlsym(RTLD_NEXT, "open");
-  gSystemClose = (close_t)dlsym(RTLD_NEXT, "close");
-  gSystemRead = (read_t)dlsym(RTLD_NEXT, "read");
-  gSystemWrite = (write_t)dlsym(RTLD_NEXT, "write");
-  gSystemPread = (pread_t)dlsym(RTLD_NEXT, "pread");
-  gSystemPwrite = (pwrite_t)dlsym(RTLD_NEXT, "pwrite");
-  
-  // Store these in the global pointers that our InterposedXXX functions use
-  gOriginalOpen = gSystemOpen;
-  gOriginalClose = gSystemClose;
-  gOriginalRead = gSystemRead;
-  gOriginalWrite = gSystemWrite;
-  gOriginalPread = gSystemPread;
-  gOriginalPwrite = gSystemPwrite;
-  
+  // ARM64: Use built-in interposition - function pointers already initialized
+#ifdef MOZ_ENABLE_PROFILE_ENCRYPTION_INTERPOSER
   printf_stderr("CryptoIOInterposer: ARM64 - Interposition ready (functions will be hooked automatically)\n");
+  
+  // Ensure original function pointers are initialized
+  InitializeOriginalFunctionPointers();
+#else
+  printf_stderr("CryptoIOInterposer: ARM64 - Interposition disabled at build time (no performance overhead)\n");
+#endif // MOZ_ENABLE_PROFILE_ENCRYPTION_INTERPOSER
   
 #else
   // x64: Use mach_override for manual hooking

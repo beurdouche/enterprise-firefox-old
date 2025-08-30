@@ -152,6 +152,8 @@ void trackFileHandleIfUnderProfile(HANDLE aFileHandle, POBJECT_ATTRIBUTES aObjec
           MOZ_CRASH("Existing file handle");
         }
         handlesOfInterest[aFileHandle] = filename;
+        printf_stderr("CryptoIOInterposer: Now tracking file handle %p for: %s\n", 
+                      aFileHandle, NS_ConvertUTF16toUTF8(filename).get());
       }
     }
   }
@@ -290,6 +292,12 @@ static NTSTATUS NTAPI InterposedNtReadFile(HANDLE aFileHandle, HANDLE aEvent,
       size_t offset = aOffset ? aOffset->QuadPart : 0;
       size_t firstBlock = 0, lastBlock = 0;
       mozilla::ComputeBlocks(realLength, offset, &firstBlock, &lastBlock);
+      size_t numBlocks = (lastBlock - firstBlock) + 1;
+      
+      printf_stderr("CryptoIOInterposer: DECRYPT READ - File: %s, Size: %lu bytes, Offset: %zu, "
+                    "Blocks: %zu-%zu (%zu blocks), Block size: %zu bytes\n", 
+                    filename, realLength, offset, firstBlock, lastBlock, numBlocks, 
+                    mozilla::GetCryptoBlockSize());
       size_t readSpan = mozilla::GetBlocksAccessSize(firstBlock, lastBlock);
       void* encryptedBlocksBuffer = (void*)malloc(sizeof(char) * readSpan);
       memset(encryptedBlocksBuffer, '0', readSpan);
@@ -357,7 +365,11 @@ static NTSTATUS NTAPI InterposedNtReadFileScatter(
 
   // Perform decryption
   if (NT_SUCCESS(realStatus) && isFileHandleTracked(aFileHandle)) {
-    printf_stderr("%s: %s %p\n", "NtReadFileScatter", NS_ConvertUTF16toUTF8(handlesOfInterest[aFileHandle]).get(), aFileHandle);
+    const char* filename = strdup(NS_ConvertUTF16toUTF8(handlesOfInterest[aFileHandle]).get());
+    size_t offset = aOffset ? aOffset->QuadPart : 0;
+    printf_stderr("CryptoIOInterposer: DECRYPT SCATTER READ - File: %s, Size: %lu bytes, Offset: %zu, Handle: %p\n", 
+                  filename, aLength, offset, aFileHandle);
+    free((void*)filename);
   }
 
   return realStatus;
@@ -380,6 +392,12 @@ static NTSTATUS NTAPI InterposedNtWriteFile(HANDLE aFileHandle, HANDLE aEvent,
       size_t offset = aOffset ? aOffset->QuadPart : 0;
       size_t firstBlock = 0, lastBlock = 0;
       mozilla::ComputeBlocks(aLength, offset, &firstBlock, &lastBlock);
+      size_t numBlocks = (lastBlock - firstBlock) + 1;
+      
+      printf_stderr("CryptoIOInterposer: ENCRYPT WRITE - File: %s, Size: %lu bytes, Offset: %zu, "
+                    "Blocks: %zu-%zu (%zu blocks), Block size: %zu bytes\n", 
+                    filename, aLength, offset, firstBlock, lastBlock, numBlocks, 
+                    mozilla::GetCryptoBlockSize());
       size_t writeSpan = mozilla::GetBlocksAccessSize(firstBlock, lastBlock);
       void* encryptedBlocksBuffer = (void*)malloc(sizeof(char) * writeSpan);
       memset(encryptedBlocksBuffer, 0x42, writeSpan);
@@ -459,7 +477,11 @@ static NTSTATUS NTAPI InterposedNtWriteFileGather(
 
   // Perform encryption
   if (isFileHandleTracked(aFileHandle)) {
-    printf_stderr("%s: %s %p\n", "NtWriteFileGather", NS_ConvertUTF16toUTF8(handlesOfInterest[aFileHandle]).get(), aFileHandle);
+    const char* filename = strdup(NS_ConvertUTF16toUTF8(handlesOfInterest[aFileHandle]).get());
+    size_t offset = aOffset ? aOffset->QuadPart : 0;
+    printf_stderr("CryptoIOInterposer: ENCRYPT GATHER WRITE - File: %s, Size: %lu bytes, Offset: %zu, Handle: %p\n", 
+                  filename, aLength, offset, aFileHandle);
+    free((void*)filename);
   }
 
   // Execute original function
