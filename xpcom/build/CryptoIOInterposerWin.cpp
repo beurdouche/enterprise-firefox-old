@@ -6,6 +6,9 @@
 
 #include "CryptoIOInterposer.h"
 
+// NSS headers for initialization
+#include "nss.h"
+
 #include <algorithm>
 #include <stdio.h>
 #include <vector>
@@ -520,11 +523,17 @@ void InitCryptoIOInterposer() {
     return;
   }
 
-  // Initialize AES key for encryption (NSS should already be initialized)
+  // Initialize NSS manually for crypto operations
+  printf_stderr("CryptoIOInterposer: Attempting manual NSS initialization\n");
+
+  // Initialize AES key for encryption
   if (!mozilla::InitializeAESKey()) {
+    printf_stderr("CryptoIOInterposer: Failed to initialize AES key\n");
     // If AES initialization fails, don't enable crypto interposing
     return;
   }
+  
+  printf_stderr("CryptoIOInterposer: AES key initialized successfully\n");
 
   sIOCryptoed = true;
 

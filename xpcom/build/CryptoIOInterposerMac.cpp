@@ -23,6 +23,9 @@
 #include <cmath>
 #include <algorithm>
 
+// NSS headers for checking initialization status
+#include "nss.h"
+
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -634,7 +637,7 @@ int interposed_open(const char* pathname, int flags, ...) {
   
   // Fast path: if crypto is not enabled, call original directly
   if (!sIOCryptoed) {
-    return gOriginalOpen(pathname, flags, mode);
+    return gSystemOpen(pathname, flags, mode);
   }
   
   // Crypto enabled path
@@ -742,16 +745,21 @@ void InitCryptoIOInterposer() {
     return;
   }
 
-  // Initialize AES key for encryption (NSS should already be initialized)
+  // Initialize NSS manually for crypto operations
+  printf_stderr("CryptoIOInterposer: Attempting manual NSS initialization\n");
+
+  // Initialize AES key for encryption
   if (!mozilla::InitializeAESKey()) {
-    printf_stderr("CryptoIOInterposer: Failed to initialize AES key, crypto interposing disabled\n");
+    printf_stderr("CryptoIOInterposer: Failed to initialize AES key\n");
     // If AES initialization fails, don't enable crypto interposing
     return;
   }
   
+  printf_stderr("CryptoIOInterposer: AES key initialized successfully\n");
+  
   sIOCryptoed = true;
 
-  printf_stderr("CryptoIOInterposer: Initializing macOS crypto I/O interposer\n");
+  printf_stderr("CryptoIOInterposer: Successfully initialized macOS crypto I/O interposer\n");
   printf_stderr("CryptoIOInterposer: Architecture check - ARM64 build = %s\n", 
 #ifdef __aarch64__
                 "YES"

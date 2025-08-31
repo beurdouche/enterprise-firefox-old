@@ -12,6 +12,9 @@
 #include <cstring>
 #include <cmath>
 
+// For printf_stderr
+#include "prprf.h"
+
 // NSS headers for AES-GCM encryption
 #include "pkcs11t.h"
 #include "seccomon.h"
@@ -79,6 +82,17 @@ size_t GetBlocksAccessSize(size_t aFirstBlock, size_t aLastBlock) {
 bool InitializeAESKey() {
   if (gAESKey != nullptr) {
     return true; // Already initialized
+  }
+
+  // Initialize NSS if not already initialized
+  if (!NSS_IsInitialized()) {
+    printf_stderr("CryptoIOInterposerNSS: NSS not initialized, attempting manual initialization...\n");
+    SECStatus rv = NSS_NoDB_Init(nullptr);
+    if (rv != SECSuccess) {
+      printf_stderr("CryptoIOInterposerNSS: Failed to initialize NSS manually\n");
+      return false;
+    }
+    printf_stderr("CryptoIOInterposerNSS: NSS manually initialized successfully\n");
   }
 
   // NSS should already be initialized by the time we get here
