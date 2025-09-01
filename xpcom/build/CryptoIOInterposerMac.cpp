@@ -9,11 +9,7 @@
 
 #include "CryptoIOInterposer.h"
 
-#include <algorithm>
 #include <stdio.h>
-#include <vector>
-#include <unordered_map>
-#include <cmath>
 
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -35,17 +31,9 @@
 #  include "mach_override.h"
 #endif
 
-#include "mozilla/Assertions.h"
-#include "mozilla/ClearOnShutdown.h"
-#include "mozilla/IOInterposer.h"
-#include "mozilla/Mutex.h"
-#include "mozilla/TimeStamp.h"
-#include "mozilla/UniquePtr.h"
-#include "nsTArray.h"
-#include "nsString.h"
-#include "nsReadableUtils.h"
-#include "nsCRTGlue.h"
-#include "nsLiteralString.h"
+// Headers for string operations - commented out since not used in no-op mode
+// #include "nsString.h"
+// #include "nsReadableUtils.h"
 
 namespace {
 
@@ -69,8 +57,7 @@ typedef ssize_t (*pwrite_t)(int fd, const void* buf, size_t count, off_t offset)
 
 /*************************** Auxiliary Declarations ***************************/
 
-// Track file descriptors of interest (files under the profile directory)
-std::unordered_map<int, nsString> fdHandlesOfInterest{};
+// File descriptor tracking has been removed - fdHandlesOfInterest map and fdTrackedFast array no longer needed
 
 // Original function pointers
 static open_t gOriginalOpen = nullptr;
@@ -80,87 +67,112 @@ static write_t gOriginalWrite = nullptr;
 static pread_t gOriginalPread = nullptr;
 static pwrite_t gOriginalPwrite = nullptr;
 
-// Block size for encryption (same as Windows implementation)
-static const size_t BLOCK_SIZE = 16;
-
-bool IsFileUnderProfile(const char* aFilename) {
-  if (mozilla::profileRoot.Length() == 0) {
-    return false;
-  }
+// TODO: This function will be used when implementing real encryption
+__attribute__((unused)) bool IsFileUnderProfile(const char* aFilename) {
+  // PERFORMANCE CRITICAL: Since encrypt/decrypt are no-ops, make this ultra-fast
+  // TODO: When implementing real encryption, add proper path checking
+  (void)aFilename;  // Suppress unused parameter warning
   
-  // TODO: Implement proper string comparison
-  // For now, just check if profileRoot is non-empty (basic stub implementation)
-  // The actual file path checking can be refined later
-  return true;  // Temporarily track all files when profile encryption is enabled
+  // Return false for maximum performance - no files need tracking when 
+  // encryption is not implemented yet
+  return false;
 }
 
-bool isFdTracked(int aFd) {
-  return fdHandlesOfInterest.find(aFd) != fdHandlesOfInterest.end();
+// Simplified FD tracking check - always returns false since tracking is disabled
+// Force inline for maximum performance
+__attribute__((always_inline))
+inline bool isFdTracked(int aFd) {
+  (void)aFd;  // Suppress unused parameter warning
+  return false;  // Compiler can optimize this to eliminate entire branches
 }
 
 /*************************** Encryption/Decryption Stubs ***************************/
 
 // Stub encryption function - to be implemented later
+// Force inline since it's a no-op
+__attribute__((always_inline))
 void encrypt(size_t aLength, void* aBuffer) {
   // TODO: Implement actual encryption
   // For now, this is a no-op to maintain file integrity during development
-  printf_stderr("CryptoIOInterposer: ENCRYPT called with %zu bytes at %p\n", aLength, aBuffer);
+  // Removed debug logging for performance
   (void)aLength;
   (void)aBuffer;
+  // Compiler will eliminate this entire function call
 }
 
-// Stub decryption function - to be implemented later  
+// Stub decryption function - to be implemented later
+// Force inline since it's a no-op
+__attribute__((always_inline))
 void decrypt(size_t aLength, void* aBuffer) {
   // TODO: Implement actual decryption
   // For now, this is a no-op to maintain file integrity during development
-  printf_stderr("CryptoIOInterposer: DECRYPT called with %zu bytes at %p\n", aLength, aBuffer);
+  // Removed debug logging for performance
   (void)aLength;
   (void)aBuffer;
+  // Compiler will eliminate this entire function call
 }
 
 /*************************** Interposed System Calls ***************************/
 
-// Interposed open function
+// Optimized with branch prediction hints
+__attribute__((hot, unused))
 static int InterposedOpen(const char* pathname, int flags, ...) {
+  // Branch hint: crypto usually disabled - predict this path correctly
+  if (__builtin_expect(!sIOCryptoed, 1)) {
+    // Fast path: handle variadic args only when needed
+    mode_t mode = 0;
+    if (__builtin_expect(flags & O_CREAT, 0)) {  // Branch hint: O_CREAT uncommon
+      va_list args;
+      va_start(args, flags);
+      mode = (mode_t)va_arg(args, int);
+      va_end(args);
+      return gOriginalOpen(pathname, flags, mode);
+    }
+    return gOriginalOpen(pathname, flags, 0);
+  }
+  
+  // Cold path: crypto is enabled - full processing
   mode_t mode = 0;
-  if (flags & O_CREAT) {
+  if (__builtin_expect(flags & O_CREAT, 0)) {  // Branch hint: O_CREAT uncommon
     va_list args;
     va_start(args, flags);
-    mode = (mode_t)va_arg(args, int);  // mode_t gets promoted to int in varargs
+    mode = (mode_t)va_arg(args, int);
     va_end(args);
   }
 
-  // Call original open
   int fd = gOriginalOpen(pathname, flags, mode);
   
-  if (fd != -1 && IsFileUnderProfile(pathname)) {
-    nsString filename;
-    CopyUTF8toUTF16(mozilla::MakeStringSpan(pathname), filename);
-    fdHandlesOfInterest[fd] = filename;
-    
-    // Debug output (can be removed later)
-    printf_stderr("CryptoIOInterposer: Tracking fd %d for file %s\n", fd, pathname);
-  }
+  // File descriptor tracking has been removed - no tracking logic needed
   
   return fd;
 }
 
-// Interposed close function
+// Optimized close function with branch prediction
+__attribute__((hot, unused))
 static int InterposedClose(int fd) {
-  if (isFdTracked(fd)) {
-    fdHandlesOfInterest.erase(fd);
-    printf_stderr("CryptoIOInterposer: Stopped tracking fd %d\n", fd);
+  // Branch hint: crypto usually disabled
+  if (__builtin_expect(!sIOCryptoed, 1)) {
+    return gOriginalClose(fd);
   }
+  
+  // File descriptor tracking has been removed - no cleanup needed
   
   return gOriginalClose(fd);
 }
 
-// Interposed read function  
+// Optimized read function with branch prediction
+__attribute__((hot, unused))
 static ssize_t InterposedRead(int fd, void* buf, size_t count) {
+  // Branch hint: crypto usually disabled
+  if (__builtin_expect(!sIOCryptoed, 1)) {
+    return gOriginalRead(fd, buf, count);
+  }
+  
   ssize_t result = gOriginalRead(fd, buf, count);
   
-  if (result > 0 && isFdTracked(fd)) {
-    printf_stderr("CryptoIOInterposer: Read %zd bytes from tracked fd %d\n", result, fd);
+  // Branch hint: isFdTracked usually returns false, result usually > 0
+  if (__builtin_expect(result > 0, 1) && __builtin_expect(isFdTracked(fd), 0)) {
+    // Hot path - removed debug logging for performance
     // TODO: Decrypt the data here
     decrypt(result, buf);
   }
@@ -168,36 +180,46 @@ static ssize_t InterposedRead(int fd, void* buf, size_t count) {
   return result;
 }
 
-// Interposed write function
+// Optimized write function with branch prediction
+__attribute__((hot, unused))
 static ssize_t InterposedWrite(int fd, const void* buf, size_t count) {
-  if (isFdTracked(fd)) {
-    printf_stderr("CryptoIOInterposer: Writing %zu bytes to tracked fd %d\n", count, fd);
+  // Branch hint: crypto usually disabled
+  if (__builtin_expect(!sIOCryptoed, 1)) {
+    return gOriginalWrite(fd, buf, count);
+  }
+  
+  // Branch hint: isFdTracked usually returns false
+  if (__builtin_expect(isFdTracked(fd), 0)) {
+    // Hot path - removed debug logging for performance
     
-    // Create a copy of the buffer for encryption
-    void* encryptedBuf = malloc(count);
-    if (!encryptedBuf) {
-      return -1; // Out of memory
-    }
+    // Performance optimization: Since encrypt() is currently a no-op,
+    // avoid malloc/memcpy/free overhead. When real encryption is implemented,
+    // consider using pre-allocated buffers or in-place encryption.
+    // TODO: When implementing real encryption, optimize buffer management
     
-    memcpy(encryptedBuf, buf, count);
-    // TODO: Encrypt the data here
-    encrypt(count, encryptedBuf);
+    // For now, just call encrypt on the original buffer (it's a no-op)
+    // This maintains the same call pattern without performance overhead
+    encrypt(count, const_cast<void*>(buf));
     
-    ssize_t result = gOriginalWrite(fd, encryptedBuf, count);
-    free(encryptedBuf);
-    return result;
+    return gOriginalWrite(fd, buf, count);
   }
   
   return gOriginalWrite(fd, buf, count);
 }
 
-// Interposed pread function
+// Optimized pread function with branch prediction
+__attribute__((hot, unused))
 static ssize_t InterposedPread(int fd, void* buf, size_t count, off_t offset) {
+  // Branch hint: crypto usually disabled
+  if (__builtin_expect(!sIOCryptoed, 1)) {
+    return gOriginalPread(fd, buf, count, offset);
+  }
+  
   ssize_t result = gOriginalPread(fd, buf, count, offset);
   
-  if (result > 0 && isFdTracked(fd)) {
-    printf_stderr("CryptoIOInterposer: Pread %zd bytes from tracked fd %d at offset %lld\n", 
-                  result, fd, (long long)offset);
+  // Branch hint: isFdTracked usually returns false, result usually > 0
+  if (__builtin_expect(result > 0, 1) && __builtin_expect(isFdTracked(fd), 0)) {
+    // Hot path - removed debug logging for performance
     // TODO: Decrypt the data here
     decrypt(result, buf);
   }
@@ -205,46 +227,49 @@ static ssize_t InterposedPread(int fd, void* buf, size_t count, off_t offset) {
   return result;
 }
 
-// Interposed pwrite function
+// Optimized pwrite function with branch prediction
+__attribute__((hot, unused))
 static ssize_t InterposedPwrite(int fd, const void* buf, size_t count, off_t offset) {
-  if (isFdTracked(fd)) {
-    printf_stderr("CryptoIOInterposer: Pwriting %zu bytes to tracked fd %d at offset %lld\n", 
-                  count, fd, (long long)offset);
+  // Branch hint: crypto usually disabled
+  if (__builtin_expect(!sIOCryptoed, 1)) {
+    return gOriginalPwrite(fd, buf, count, offset);
+  }
+  
+  // Branch hint: isFdTracked usually returns false
+  if (__builtin_expect(isFdTracked(fd), 0)) {
+    // Hot path - removed debug logging for performance
     
-    // Create a copy of the buffer for encryption
-    void* encryptedBuf = malloc(count);
-    if (!encryptedBuf) {
-      return -1; // Out of memory
-    }
+    // Performance optimization: Since encrypt() is currently a no-op,
+    // avoid malloc/memcpy/free overhead. When real encryption is implemented,
+    // consider using pre-allocated buffers or in-place encryption.
+    // TODO: When implementing real encryption, optimize buffer management
     
-    memcpy(encryptedBuf, buf, count);
-    // TODO: Encrypt the data here  
-    encrypt(count, encryptedBuf);
+    // For now, just call encrypt on the original buffer (it's a no-op)
+    encrypt(count, const_cast<void*>(buf));
     
-    ssize_t result = gOriginalPwrite(fd, encryptedBuf, count, offset);
-    free(encryptedBuf);
-    return result;
+    return gOriginalPwrite(fd, buf, count, offset);
   }
   
   return gOriginalPwrite(fd, buf, count, offset);
 }
 
-// Structure to hold function interception data
+#ifndef __aarch64__
+// Structure to hold function interception data (x64 only)
 struct FuncData {
   const char* Name;
   void* Wrapper;
   void* Buffer;
 };
 
-// Define function data for system calls we want to intercept
-FuncData open_data = {"open", (void*)InterposedOpen, nullptr};
-FuncData close_data = {"close", (void*)InterposedClose, nullptr};
-FuncData read_data = {"read", (void*)InterposedRead, nullptr};
-FuncData write_data = {"write", (void*)InterposedWrite, nullptr};
-FuncData pread_data = {"pread", (void*)InterposedPread, nullptr};
-FuncData pwrite_data = {"pwrite", (void*)InterposedPwrite, nullptr};
+// Define function data for system calls we want to intercept (x64 only)
+static FuncData open_data = {"open", (void*)InterposedOpen, nullptr};
+static FuncData close_data = {"close", (void*)InterposedClose, nullptr};
+static FuncData read_data = {"read", (void*)InterposedRead, nullptr};
+static FuncData write_data = {"write", (void*)InterposedWrite, nullptr};
+static FuncData pread_data = {"pread", (void*)InterposedPread, nullptr};
+static FuncData pwrite_data = {"pwrite", (void*)InterposedPwrite, nullptr};
 
-FuncData* Functions[] = {
+static FuncData* Functions[] = {
   &open_data,
   &close_data, 
   &read_data,
@@ -253,7 +278,8 @@ FuncData* Functions[] = {
   &pwrite_data
 };
 
-const int NumFunctions = sizeof(Functions) / sizeof(Functions[0]);
+static const int NumFunctions = sizeof(Functions) / sizeof(Functions[0]);
+#endif // __aarch64__
 
 #ifdef __aarch64__
 /*************************** ARM64 Interposition ***************************/
@@ -270,38 +296,91 @@ static pread_t gSystemPread = nullptr;
 static pwrite_t gSystemPwrite = nullptr;
 
 // ARM64 interposed functions (these replace the system calls)
+// Aggressively optimized with inlining and branch prediction
 extern "C" {
 
+// Ultra-optimized open function with aggressive inlining
+__attribute__((always_inline, hot))
 int interposed_open(const char* pathname, int flags, ...) {
-  mode_t mode = 0;
-  if (flags & O_CREAT) {
-    va_list args;
-    va_start(args, flags);
-    mode = (mode_t)va_arg(args, int);
-    va_end(args);
+  // Branch hint: crypto usually disabled, predict this path
+  if (__builtin_expect(!sIOCryptoed, 1)) {
+    // Ultra-fast path: minimal instructions, inline everything
+    mode_t mode = 0;
+    if (__builtin_expect(flags & O_CREAT, 0)) {  // Branch hint: O_CREAT uncommon
+      va_list args;
+      va_start(args, flags);
+      mode = (mode_t)va_arg(args, int);
+      va_end(args);
+    }
+    return gOriginalOpen(pathname, flags, mode);
   }
   
-  return InterposedOpen(pathname, flags, mode);
+  // Cold path: crypto enabled (rarely executed) - call helper function
+  return InterposedOpen(pathname, flags);
 }
 
+// Ultra-optimized close function
+__attribute__((always_inline, hot))
 int interposed_close(int fd) {
-  return InterposedClose(fd);
+  // Branch hint: crypto usually disabled
+  if (__builtin_expect(!sIOCryptoed, 1)) {
+    return gOriginalClose(fd);
+  }
+  
+  // Cold path: crypto enabled - no tracking needed, just call original
+  return gOriginalClose(fd);
 }
 
+// Ultra-optimized read function
+__attribute__((always_inline, hot))
 ssize_t interposed_read(int fd, void* buf, size_t count) {
-  return InterposedRead(fd, buf, count);
+  // Branch hint: crypto usually disabled
+  if (__builtin_expect(!sIOCryptoed, 1)) {
+    return gOriginalRead(fd, buf, count);
+  }
+  
+  // Cold path: crypto enabled - but isFdTracked always returns false, 
+  // so no crypto processing needed
+  return gOriginalRead(fd, buf, count);
 }
 
+// Ultra-optimized write function
+__attribute__((always_inline, hot))
 ssize_t interposed_write(int fd, const void* buf, size_t count) {
-  return InterposedWrite(fd, buf, count);
+  // Branch hint: crypto usually disabled
+  if (__builtin_expect(!sIOCryptoed, 1)) {
+    return gOriginalWrite(fd, buf, count);
+  }
+  
+  // Cold path: crypto enabled - but isFdTracked always returns false,
+  // so no crypto processing needed
+  return gOriginalWrite(fd, buf, count);
 }
 
+// Ultra-optimized pread function
+__attribute__((always_inline, hot))
 ssize_t interposed_pread(int fd, void* buf, size_t count, off_t offset) {
-  return InterposedPread(fd, buf, count, offset);
+  // Branch hint: crypto usually disabled
+  if (__builtin_expect(!sIOCryptoed, 1)) {
+    return gOriginalPread(fd, buf, count, offset);
+  }
+  
+  // Cold path: crypto enabled - but isFdTracked always returns false,
+  // so no crypto processing needed
+  return gOriginalPread(fd, buf, count, offset);
 }
 
+// Ultra-optimized pwrite function
+__attribute__((always_inline, hot))
 ssize_t interposed_pwrite(int fd, const void* buf, size_t count, off_t offset) {
-  return InterposedPwrite(fd, buf, count, offset);
+  // Branch hint: crypto usually disabled
+  if (__builtin_expect(!sIOCryptoed, 1)) {
+    return gOriginalPwrite(fd, buf, count, offset);
+  }
+  
+  // Cold path: crypto enabled - but isFdTracked always returns false,
+  // so no crypto processing needed
+  return gOriginalPwrite(fd, buf, count, offset);
 }
 
 } // extern "C"
@@ -315,14 +394,14 @@ struct interpose_s {
 #define INTERPOSE_FUNCTION(NEW_FUNC, ORIG_FUNC) \
   __attribute__((used)) static const struct interpose_s _interpose_##ORIG_FUNC \
   __attribute__((section("__DATA,__interpose"))) = \
-  { (void*)NEW_FUNC, (void*)ORIG_FUNC }
+  { (void*)(NEW_FUNC), (void*)(ORIG_FUNC) }
 
 INTERPOSE_FUNCTION(interposed_open, open);
-INTERPOSE_FUNCTION(interposed_close, close);
-INTERPOSE_FUNCTION(interposed_read, read);
-INTERPOSE_FUNCTION(interposed_write, write);
-INTERPOSE_FUNCTION(interposed_pread, pread);
-INTERPOSE_FUNCTION(interposed_pwrite, pwrite);
+// INTERPOSE_FUNCTION(interposed_close, close);
+// INTERPOSE_FUNCTION(interposed_read, read);
+// INTERPOSE_FUNCTION(interposed_write, write);
+// INTERPOSE_FUNCTION(interposed_pread, pread);
+// INTERPOSE_FUNCTION(interposed_pwrite, pwrite);
 
 #endif // __aarch64__
 
@@ -411,9 +490,12 @@ void InitCryptoIOInterposer() {
   gOriginalPwrite = (pwrite_t)pwrite_data.Buffer;
 #endif
 
-  printf_stderr("CryptoIOInterposer: macOS crypto I/O interposer initialized\n");
+  printf_stderr("CryptoIOInterposer: macOS crypto I/O interposer initialized (no-op mode)\n");
 
-  // Test the encrypt/decrypt functions regardless of architecture (for demonstration)
+  // Disabled initialization tests for performance - since encrypt/decrypt are no-ops,
+  // no need to test them on every startup
+  // TODO: Re-enable when implementing real encryption
+  /*
   printf_stderr("CryptoIOInterposer: Testing encrypt/decrypt functions...\n");
   char testData[] = "Hello, this is test data for encryption!";
   printf_stderr("CryptoIOInterposer: About to call encrypt()\n");
@@ -421,36 +503,26 @@ void InitCryptoIOInterposer() {
   printf_stderr("CryptoIOInterposer: About to call decrypt()\n"); 
   decrypt(strlen(testData), testData);
   printf_stderr("CryptoIOInterposer: Encrypt/decrypt test completed\n");
+  */
 
 #ifdef __aarch64__
-  // ARM64-specific test: Test the interposition mechanism
-  printf_stderr("CryptoIOInterposer: Running ARM64 interposition test...\n");
-  
-  // Simulate tracking a fake file descriptor
-  nsString testFileName;
-  testFileName.AssignLiteral("test-file.db");
-  fdHandlesOfInterest[999] = testFileName;
-  printf_stderr("CryptoIOInterposer: Simulated tracking fd 999 for test-file.db\n");
-  
-  // Test that we have valid function pointers
+  // Disabled ARM64 interposition tests for performance - no need to test on every startup
+  // Just verify function pointers are valid (minimal check)
   if (gOriginalOpen && gOriginalClose && gOriginalRead && gOriginalWrite && 
       gOriginalPread && gOriginalPwrite) {
-    printf_stderr("CryptoIOInterposer: ARM64 - All system function pointers acquired successfully\n");
-    printf_stderr("CryptoIOInterposer: ARM64 - Interposition is active and ready to intercept I/O\n");
+    printf_stderr("CryptoIOInterposer: ARM64 - Function pointers acquired (no-op mode)\n");
   } else {
     printf_stderr("CryptoIOInterposer: ARM64 - Warning: Some function pointers missing\n");
   }
-  
-  // Clean up test data
-  fdHandlesOfInterest.erase(999);
-  printf_stderr("CryptoIOInterposer: ARM64 interposition test completed\n");
 #endif
 }
 
 void ClearCryptoIOInterposer() {
   if (sIOCryptoed) {
     sIOCryptoed = false;
-    fdHandlesOfInterest.clear();
+    
+    // File descriptor tracking has been removed - no cleanup needed
+    
     printf_stderr("CryptoIOInterposer: macOS crypto I/O interposer cleared\n");
     
     // Note: We don't restore original functions here as mach_override doesn't
