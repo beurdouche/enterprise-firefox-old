@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <cmath>
 #include <algorithm>
+#include <cstring>  // For strncmp, strlen, strstr
 
 // NSS headers for checking initialization status
 #include "nss.h"
@@ -98,14 +99,51 @@ static pwrite_t gOriginalPwrite = nullptr;
 // Block sizes are now defined in shared CryptoIOInterposerNSS.cpp
 
 bool IsFileUnderProfile(const char* aFilename) {
-  if (mozilla::profileRoot.Length() == 0) {
+  if (!aFilename || mozilla::profileRoot.Length() == 0) {
+    printf_stderr("CryptoIOInterposer: IsFileUnderProfile - aFilename=%s, profileRoot.Length()=%zu\n", 
+                  aFilename ? aFilename : "NULL", mozilla::profileRoot.Length());
     return false;
   }
   
-  // TODO: Implement proper string comparison
-  // For now, just check if profileRoot is non-empty (basic stub implementation)
-  // The actual file path checking can be refined later
-  return true;  // Temporarily track all files when profile encryption is enabled
+  // Get profile directory path (profileRoot is already UTF-8)
+  const char* profileDir = mozilla::profileRoot.get();
+  printf_stderr("CryptoIOInterposer: Checking file %s against profile %s\n", aFilename, profileDir);
+  
+  // Check if filename starts with profile directory path
+  size_t profileLen = strlen(profileDir);
+  if (strncmp(aFilename, profileDir, profileLen) != 0) {
+    printf_stderr("CryptoIOInterposer: File %s NOT under profile %s\n", aFilename, profileDir);
+    return false;
+  }
+  
+  // Only encrypt specific profile files that contain sensitive data
+  const char* filename = strrchr(aFilename, '/');
+  filename = filename ? filename + 1 : aFilename;
+  
+  // List of file patterns that need encryption
+  const char* encryptedFiles[] = {
+    "prefs.js",           // User preferences
+    // "cookies.sqlite",     // Cookies database  
+    // "formhistory.sqlite", // Form history
+    // "places.sqlite",      // Bookmarks/history
+    // "key4.db",           // Password manager keys
+    // "logins.json",       // Stored passwords
+    // "cert9.db",          // Certificates
+    // "sessionstore.jsonlz4", // Session data
+    // "storage.sqlite",    // Local storage
+    // "webappsstore.sqlite", // Web app storage
+    nullptr
+  };
+  
+  // Check if this file needs encryption
+  for (const char** pattern = encryptedFiles; *pattern; pattern++) {
+    if (strstr(filename, *pattern) != nullptr) {
+      printf_stderr("CryptoIOInterposer: File needs encryption: %s\n", aFilename);
+      return true;
+    }
+  }
+  
+  return false;  // Don't encrypt cache files, temp files, etc.
 }
 
 bool isFdTracked(int aFd) {
@@ -627,6 +665,15 @@ static void ARM64_InitializeOriginalFunctionPointers() {
 extern "C" {
 
 int interposed_open(const char* pathname, int flags, ...) {
+  static int call_count = 0;
+  call_count++;
+  
+  // Log every 100th call to reduce spam, plus profile-related calls
+  if (call_count % 100 == 1 || (pathname && strstr(pathname, "/tmp/test-profile"))) {
+    printf_stderr("CryptoIOInterposer: interposed_open #%d called for %s (sIOCryptoed=%s)\n", 
+                  call_count, pathname ? pathname : "NULL", sIOCryptoed ? "true" : "false");
+  }
+  
   mode_t mode = 0;
   if (flags & O_CREAT) {
     va_list args;
@@ -760,6 +807,7 @@ void InitCryptoIOInterposer() {
   sIOCryptoed = true;
 
   printf_stderr("CryptoIOInterposer: Successfully initialized macOS crypto I/O interposer\n");
+  printf_stderr("CryptoIOInterposer: sIOCryptoed is now set to: %s\n", sIOCryptoed ? "true" : "false");
   printf_stderr("CryptoIOInterposer: Architecture check - ARM64 build = %s\n", 
 #ifdef __aarch64__
                 "YES"

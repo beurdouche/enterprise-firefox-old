@@ -14,6 +14,7 @@
 #include <vector>
 #include <unordered_map>
 #include <cmath>
+#include <cstring>  // For string functions
 
 #include <io.h>
 #include <windows.h>
@@ -129,7 +130,47 @@ bool IsFileUnderProfile(nsAString& aFilename) {
   if (mozilla::profileRoot.Length() == 0) {
     return false;
   }
-  return FindInReadable(mozilla::profileRoot, aFilename);
+  
+  // Check if file is under profile directory
+  if (!FindInReadable(mozilla::profileRoot, aFilename)) {
+    return false;
+  }
+  
+  // Convert to UTF-8 for pattern matching
+  NS_ConvertUTF16toUTF8 filenameUTF8(aFilename);
+  const char* filename = filenameUTF8.get();
+  
+  // Extract just the filename from the full path
+  const char* baseFilename = strrchr(filename, '\\');
+  if (!baseFilename) {
+    baseFilename = strrchr(filename, '/');
+  }
+  baseFilename = baseFilename ? baseFilename + 1 : filename;
+  
+  // List of file patterns that need encryption
+  const char* encryptedFiles[] = {
+    "prefs.js",           // User preferences
+    "cookies.sqlite",     // Cookies database  
+    "formhistory.sqlite", // Form history
+    "places.sqlite",      // Bookmarks/history
+    "key4.db",           // Password manager keys
+    "logins.json",       // Stored passwords
+    "cert9.db",          // Certificates
+    "sessionstore.jsonlz4", // Session data
+    "storage.sqlite",    // Local storage
+    "webappsstore.sqlite", // Web app storage
+    nullptr
+  };
+  
+  // Check if this file needs encryption
+  for (const char** pattern = encryptedFiles; *pattern; pattern++) {
+    if (strstr(baseFilename, *pattern) != nullptr) {
+      printf_stderr("CryptoIOInterposer: File needs encryption: %s\n", filename);
+      return true;
+    }
+  }
+  
+  return false;  // Don't encrypt cache files, temp files, etc.
 }
 
 bool isFileHandleTracked(HANDLE aFileHandle) {

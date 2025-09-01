@@ -43,8 +43,8 @@ static PK11SymKey* gAESKey = nullptr;
 
 namespace mozilla {
 
-// Block size for encrypted files on disk
-static const size_t CRYPTO_BLOCK_SIZE = 2048;
+// Block size for encrypted files on disk (10kB for better performance)
+static const size_t CRYPTO_BLOCK_SIZE = 10240;
 
 // Get AES-GCM overhead size
 uint32_t GetAESGCMOverhead() {
