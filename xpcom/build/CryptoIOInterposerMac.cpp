@@ -10,6 +10,7 @@
 #include "CryptoIOInterposer.h"
 
 #include <stdio.h>
+#include <unordered_set>
 
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -57,7 +58,9 @@ typedef ssize_t (*pwrite_t)(int fd, const void* buf, size_t count, off_t offset)
 
 /*************************** Auxiliary Declarations ***************************/
 
-// File descriptor tracking has been removed - fdHandlesOfInterest map and fdTrackedFast array no longer needed
+// Lightweight file descriptor tracking for crypto-relevant files only
+// Performance optimization: Use a simple set for tracking crypto FDs
+static std::unordered_set<int> sCryptoFds;
 
 // Original function pointers
 static open_t gOriginalOpen = nullptr;
@@ -67,23 +70,56 @@ static write_t gOriginalWrite = nullptr;
 static pread_t gOriginalPread = nullptr;
 static pwrite_t gOriginalPwrite = nullptr;
 
-// TODO: This function will be used when implementing real encryption
-__attribute__((unused)) bool IsFileUnderProfile(const char* aFilename) {
-  // PERFORMANCE CRITICAL: Since encrypt/decrypt are no-ops, make this ultra-fast
-  // TODO: When implementing real encryption, add proper path checking
-  (void)aFilename;  // Suppress unused parameter warning
+// Enhanced path-based filtering for selective encryption
+__attribute__((always_inline))
+bool IsFileUnderProfile(const char* aFilename) {
+  // Fast null check with branch hint
+  if (__builtin_expect(!aFilename, 0)) {
+    return false;
+  }
   
-  // Return false for maximum performance - no files need tracking when 
-  // encryption is not implemented yet
+  // Ultra-fast checks for Firefox-related files that should be encrypted
+  // Branch hint: most files won't match these patterns
+  
+  // Check for Firefox profile directory patterns
+  if (__builtin_expect(strstr(aFilename, "firefox") != nullptr, 0) ||
+      __builtin_expect(strstr(aFilename, "Firefox") != nullptr, 0) ||
+      __builtin_expect(strstr(aFilename, ".mozilla") != nullptr, 0) ||
+      __builtin_expect(strstr(aFilename, "profile") != nullptr, 0)) {
+    return true;
+  }
+  
+  // Check for specific file types that should be encrypted
+  const char* ext = strrchr(aFilename, '.');
+  if (__builtin_expect(ext != nullptr, 1)) {
+    if (__builtin_expect(strcmp(ext, ".db") == 0, 0) ||          // SQLite databases
+        __builtin_expect(strcmp(ext, ".sqlite") == 0, 0) ||     // SQLite files  
+        __builtin_expect(strcmp(ext, ".json") == 0, 0) ||       // Settings files
+        __builtin_expect(strcmp(ext, ".dat") == 0, 0) ||        // Data files
+        __builtin_expect(strcmp(ext, ".cfg") == 0, 0)) {        // Config files
+      return true;
+    }
+  }
+  
+  // Check for specific Firefox file patterns
+  if (__builtin_expect(strstr(aFilename, "cookies") != nullptr, 0) ||
+      __builtin_expect(strstr(aFilename, "bookmarks") != nullptr, 0) ||
+      __builtin_expect(strstr(aFilename, "history") != nullptr, 0) ||
+      __builtin_expect(strstr(aFilename, "prefs") != nullptr, 0) ||
+      __builtin_expect(strstr(aFilename, "places") != nullptr, 0)) {
+    return true;
+  }
+  
+  // Default: don't encrypt
   return false;
 }
 
-// Simplified FD tracking check - always returns false since tracking is disabled
+// Lightweight FD tracking check for crypto-relevant files
 // Force inline for maximum performance
 __attribute__((always_inline))
 inline bool isFdTracked(int aFd) {
-  (void)aFd;  // Suppress unused parameter warning
-  return false;  // Compiler can optimize this to eliminate entire branches
+  // Branch hint: most FDs won't be tracked for crypto
+  return __builtin_expect(sCryptoFds.count(aFd) > 0, 0);
 }
 
 /*************************** Encryption/Decryption Stubs ***************************/
@@ -114,7 +150,7 @@ void decrypt(size_t aLength, void* aBuffer) {
 
 /*************************** Interposed System Calls ***************************/
 
-// Optimized with branch prediction hints
+// Optimized with branch prediction hints and path filtering
 __attribute__((hot, unused))
 static int InterposedOpen(const char* pathname, int flags, ...) {
   // Branch hint: crypto usually disabled - predict this path correctly
@@ -131,7 +167,20 @@ static int InterposedOpen(const char* pathname, int flags, ...) {
     return gOriginalOpen(pathname, flags, 0);
   }
   
-  // Cold path: crypto is enabled - full processing
+  // Branch hint: most files don't need encryption
+  if (__builtin_expect(!IsFileUnderProfile(pathname), 1)) {
+    // Fast bypass: crypto enabled but file doesn't need encryption
+    mode_t mode = 0;
+    if (__builtin_expect(flags & O_CREAT, 0)) {
+      va_list args;
+      va_start(args, flags);
+      mode = (mode_t)va_arg(args, int);
+      va_end(args);
+    }
+    return gOriginalOpen(pathname, flags, mode);
+  }
+  
+  // Cold path: crypto enabled AND file needs encryption
   mode_t mode = 0;
   if (__builtin_expect(flags & O_CREAT, 0)) {  // Branch hint: O_CREAT uncommon
     va_list args;
@@ -142,12 +191,15 @@ static int InterposedOpen(const char* pathname, int flags, ...) {
 
   int fd = gOriginalOpen(pathname, flags, mode);
   
-  // File descriptor tracking has been removed - no tracking logic needed
+  // If successful, mark this FD for crypto processing
+  if (__builtin_expect(fd >= 0, 1)) {
+    sCryptoFds.insert(fd);
+  }
   
   return fd;
 }
 
-// Optimized close function with branch prediction
+// Optimized close function with FD cleanup
 __attribute__((hot, unused))
 static int InterposedClose(int fd) {
   // Branch hint: crypto usually disabled
@@ -155,7 +207,11 @@ static int InterposedClose(int fd) {
     return gOriginalClose(fd);
   }
   
-  // File descriptor tracking has been removed - no cleanup needed
+  // Clean up crypto FD tracking if this FD was tracked
+  // Branch hint: most FDs won't be crypto FDs
+  if (__builtin_expect(sCryptoFds.count(fd) > 0, 0)) {
+    sCryptoFds.erase(fd);
+  }
   
   return gOriginalClose(fd);
 }
@@ -299,12 +355,17 @@ static pwrite_t gSystemPwrite = nullptr;
 // Aggressively optimized with inlining and branch prediction
 extern "C" {
 
-// Ultra-optimized open function with aggressive inlining
+// Ultra-optimized open function with path-based filtering
 __attribute__((always_inline, hot))
 int interposed_open(const char* pathname, int flags, ...) {
+  // DEBUG: Always print when interposed function is called
+  printf_stderr("CryptoIOInterposer: interposed_open() called - pathname='%s', sIOCryptoed=%s\n", 
+                pathname ? pathname : "(null)", sIOCryptoed ? "true" : "false");
+  
   // Branch hint: crypto usually disabled, predict this path
   if (__builtin_expect(!sIOCryptoed, 1)) {
-    // Ultra-fast path: minimal instructions, inline everything
+    // Ultra-fast path: no crypto, direct call
+    printf_stderr("CryptoIOInterposer: Taking fast path (crypto disabled)\n");
     mode_t mode = 0;
     if (__builtin_expect(flags & O_CREAT, 0)) {  // Branch hint: O_CREAT uncommon
       va_list args;
@@ -315,45 +376,118 @@ int interposed_open(const char* pathname, int flags, ...) {
     return gOriginalOpen(pathname, flags, mode);
   }
   
-  // Cold path: crypto enabled (rarely executed) - call helper function
-  return InterposedOpen(pathname, flags);
+  // Check if file needs encryption
+  bool needsEncryption = IsFileUnderProfile(pathname);
+  printf_stderr("CryptoIOInterposer: File '%s' needs encryption: %s\n", 
+                pathname, needsEncryption ? "YES" : "NO");
+  
+  // Branch hint: most files don't need encryption
+  if (__builtin_expect(!needsEncryption, 1)) {
+    // Fast bypass: crypto enabled but file doesn't need encryption
+    printf_stderr("CryptoIOInterposer: Taking bypass path (crypto enabled but file not targeted)\n");
+    mode_t mode = 0;
+    if (__builtin_expect(flags & O_CREAT, 0)) {
+      va_list args;
+      va_start(args, flags);
+      mode = (mode_t)va_arg(args, int);
+      va_end(args);
+    }
+    return gOriginalOpen(pathname, flags, mode);
+  }
+  
+  // Cold path: crypto enabled AND file needs encryption  
+  printf_stderr("CryptoIOInterposer: Taking crypto path (file will be encrypted)\n");
+  mode_t mode = 0;
+  if (__builtin_expect(flags & O_CREAT, 0)) {
+    va_list args;
+    va_start(args, flags);
+    mode = (mode_t)va_arg(args, int);
+    va_end(args);
+  }
+  
+  // Open the file
+  int fd = gOriginalOpen(pathname, flags, mode);
+  
+  // If successful, mark this FD for crypto processing
+  if (__builtin_expect(fd >= 0, 1)) {
+    sCryptoFds.insert(fd);
+    printf_stderr("CryptoIOInterposer: Marked fd %d for crypto processing\n", fd);
+  }
+  
+  return fd;
 }
 
-// Ultra-optimized close function
+// Ultra-optimized close function with FD cleanup
 __attribute__((always_inline, hot))
 int interposed_close(int fd) {
+  // DEBUG: Print when close is called
+  printf_stderr("CryptoIOInterposer: interposed_close() called - fd=%d, sIOCryptoed=%s\n", 
+                fd, sIOCryptoed ? "true" : "false");
+  
   // Branch hint: crypto usually disabled
   if (__builtin_expect(!sIOCryptoed, 1)) {
     return gOriginalClose(fd);
   }
   
-  // Cold path: crypto enabled - no tracking needed, just call original
+  // Clean up crypto FD tracking if this FD was tracked
+  // Branch hint: most FDs won't be crypto FDs
+  if (__builtin_expect(sCryptoFds.count(fd) > 0, 0)) {
+    sCryptoFds.erase(fd);
+    printf_stderr("CryptoIOInterposer: Removed fd %d from crypto tracking\n", fd);
+  }
+  
   return gOriginalClose(fd);
 }
 
 // Ultra-optimized read function
 __attribute__((always_inline, hot))
 ssize_t interposed_read(int fd, void* buf, size_t count) {
+  // DEBUG: Print when read is called (limit output to avoid spam)
+  static int readCallCount = 0;
+  if (readCallCount < 10) {
+    printf_stderr("CryptoIOInterposer: interposed_read() called - fd=%d, count=%zu, sIOCryptoed=%s\n", 
+                  fd, count, sIOCryptoed ? "true" : "false");
+    readCallCount++;
+  }
+  
   // Branch hint: crypto usually disabled
   if (__builtin_expect(!sIOCryptoed, 1)) {
     return gOriginalRead(fd, buf, count);
   }
   
-  // Cold path: crypto enabled - but isFdTracked always returns false, 
-  // so no crypto processing needed
-  return gOriginalRead(fd, buf, count);
+  ssize_t result = gOriginalRead(fd, buf, count);
+  
+  // Check if this FD needs crypto processing
+  if (result > 0 && isFdTracked(fd)) {
+    printf_stderr("CryptoIOInterposer: Decrypting %zd bytes from fd %d\n", result, fd);
+    decrypt(result, buf);
+  }
+  
+  return result;
 }
 
 // Ultra-optimized write function
 __attribute__((always_inline, hot))
 ssize_t interposed_write(int fd, const void* buf, size_t count) {
+  // DEBUG: Print when write is called (limit output to avoid spam)
+  static int writeCallCount = 0;
+  if (writeCallCount < 10) {
+    printf_stderr("CryptoIOInterposer: interposed_write() called - fd=%d, count=%zu, sIOCryptoed=%s\n", 
+                  fd, count, sIOCryptoed ? "true" : "false");
+    writeCallCount++;
+  }
+  
   // Branch hint: crypto usually disabled
   if (__builtin_expect(!sIOCryptoed, 1)) {
     return gOriginalWrite(fd, buf, count);
   }
   
-  // Cold path: crypto enabled - but isFdTracked always returns false,
-  // so no crypto processing needed
+  // Check if this FD needs crypto processing
+  if (isFdTracked(fd)) {
+    printf_stderr("CryptoIOInterposer: Encrypting %zu bytes to fd %d\n", count, fd);
+    encrypt(count, const_cast<void*>(buf));
+  }
+  
   return gOriginalWrite(fd, buf, count);
 }
 
@@ -396,7 +530,7 @@ struct interpose_s {
   __attribute__((section("__DATA,__interpose"))) = \
   { (void*)(NEW_FUNC), (void*)(ORIG_FUNC) }
 
-INTERPOSE_FUNCTION(interposed_open, open);
+// INTERPOSE_FUNCTION(interposed_open, open);
 // INTERPOSE_FUNCTION(interposed_close, close);
 // INTERPOSE_FUNCTION(interposed_read, read);
 // INTERPOSE_FUNCTION(interposed_write, write);
@@ -521,7 +655,8 @@ void ClearCryptoIOInterposer() {
   if (sIOCryptoed) {
     sIOCryptoed = false;
     
-    // File descriptor tracking has been removed - no cleanup needed
+    // Clear crypto FD tracking
+    sCryptoFds.clear();
     
     printf_stderr("CryptoIOInterposer: macOS crypto I/O interposer cleared\n");
     
