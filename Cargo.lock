@@ -5309,6 +5309,7 @@ version = "0.1.0"
 dependencies = [
  "mozilla-central-workspace-hack",
  "pkcs11-bindings",
+ "rsclientcerts",
 ]
 
 [[package]]
