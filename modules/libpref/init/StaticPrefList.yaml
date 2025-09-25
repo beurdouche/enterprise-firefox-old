@@ -1657,6 +1657,12 @@
   value: @IS_NOT_MOBILE@
   mirror: always
 
+# Enable enterprise encryption functionality.
+- name: browser.enterprise.encryption.enabled
+  type: bool
+  value: true
+  mirror: always
+
 - name: browser.find.ignore_ruby_annotations
   type: bool
   value: true

@@ -80,6 +80,7 @@ export const ConsoleClient = {
             REDIRECT_AFTER_SSO: `${this.consoleAddr}/redirect_after_sso`,
             DEFAULT_PREFS: `${this.consoleAddr}/api/browser/hacks/default`,
             REMOTE_POLICIES: `${this.consoleAddr}/api/browser/hacks/policies`,
+            KEY: `${this.consoleAddr}/api/browser/key`,
         };
     },
 
@@ -91,8 +92,8 @@ export const ConsoleClient = {
         return isTesting() ? Services.prefs.getStringPref(PREFS.SSO_CALLBACK, "") : this.ENDPOINTS.SSO_CALLBACK
     },
 
-    async fetchPolicies(url) {
-        console.debug("ConsoleClient: fetchPolicies")
+    async fetchValue(url) {
+        console.debug("ConsoleClient: fetchValue")
 
         let res;
         try {
@@ -123,17 +124,23 @@ export const ConsoleClient = {
 
     async getDefaultPrefs() {
         console.debug("ConsoleClient: getDefaultPrefs");
-        const payload = await this.fetchPolicies(this.ENDPOINTS.DEFAULT_PREFS);
+        const payload = await this.fetchValue(this.ENDPOINTS.DEFAULT_PREFS);
         return payload;
     },
 
     async getRemotePolicies() {
         console.debug("ConsoleClient: getRemotePolicies")
-        const payload = await this.fetchPolicies(this.ENDPOINTS.REMOTE_POLICIES);
+        const payload = await this.fetchValue(this.ENDPOINTS.REMOTE_POLICIES);
         return payload;
     },
 
-    // Should be used instead of FeltProcessParent setting 
+    async getPrimarySecret() {
+        console.debug("ConsoleClient: getPrimarySecret")
+        const payload = await this.fetchValue(this.ENDPOINTS.KEY);
+        return payload;
+    },
+
+    // Should be used instead of FeltProcessParent setting
     // the console address as preference when starting Firefox
     isReadyToPollPolicies() { },
 

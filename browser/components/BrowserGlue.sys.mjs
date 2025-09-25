@@ -21,6 +21,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
   BrowserUsageTelemetry: "resource:///modules/BrowserUsageTelemetry.sys.mjs",
   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
+  ConsoleClient: "chrome://felt/content/ConsoleClient.sys.mjs",
   ContentBlockingPrefs:
     "moz-src:///browser/components/protections/ContentBlockingPrefs.sys.mjs",
   ContextualIdentityService:
@@ -1065,6 +1066,82 @@ BrowserGlue.prototype = {
         task: async () => {
           await lazy.ContextualIdentityService.load();
           lazy.Discovery.update();
+        },
+      },
+
+      {
+        name: "EnterpriseEncryption.load",
+        task: async () => {
+          // Check if enterprise encryption is enabled
+          if (!Services.prefs.getBoolPref("browser.enterprise.encryption.enabled", false)) {
+            console.log("EnterpriseEncryption disabled, skipping initialization");
+            return;
+          }
+
+          // Get the access token from the prefs
+          const access_token = Services.prefs.getStringPref("browser.policies.access_token");
+
+          // Get the primary secret from the console backend
+          const response = lazy.ConsoleClient.getPrimarySecret();
+          let primary_secret;
+          try {
+            primary_secret = await response.text();
+            console.log("primary_secret: " + primary_secret);
+          } catch (e) {
+            console.error("Failed to read primary_secret from response: " + e);
+            return;
+          }
+
+          // Load the PK11 token
+          const tokenDB = Cc["@mozilla.org/security/pk11tokendb;1"].getService(
+            Ci.nsIPK11TokenDB
+          );
+
+          // Initialize the variables
+          let pk11token;
+          let isPasswordValid;
+          let isPasswordNeeded;
+
+          // Check if the PK11 token requires a password before attempting to initialize and check it
+          try {
+            pk11token = tokenDB.getInternalKeyToken();
+            isPasswordNeeded = pk11token.needsUserInit || pk11token.needsLogin();
+            console.log(`PK11 token needs password: ${isPasswordNeeded}`);
+          } catch (e) {
+            console.error("Error checking if PK11 token needs password: " + e);
+            return;
+          }
+
+          // If the PK11 token does not need a password, initialize it with the primary_secret
+          if (!isPasswordNeeded) {
+            try {
+              pk11token = tokenDB.getInternalKeyToken();
+              pk11token.initPassword(primary_secret);
+              console.log("PK11 token password initialized with primary_secret.");
+            } catch (e) {
+              console.error("Failed to initialize PK11 token password: " + e);
+              return;
+            }
+          }
+
+          // If the PK11 token needs a password, check it against the primary_secret
+          try {
+            isPasswordValid = pk11token.checkPassword(primary_secret);
+          } catch (e) {
+            console.error("Error checking password against PK11 token: " + e);
+            return;
+          }
+
+          // Logging using console.log for visibility in browser console
+          console.log(`Password against the PK11 token: ${isPasswordValid}`);
+
+          if (!isPasswordValid) {
+            console.error("Password against the PK11 token is not valid");
+            return;
+          } else {
+            console.log("Password against the PK11 token is valid");
+          }
+          console.log("EnterpriseEncryption.load finished");
         },
       },
     ];
