@@ -1660,7 +1660,7 @@
 # Enable enterprise encryption functionality.
 - name: browser.enterprise.encryption.enabled
   type: bool
-  value: true
+  value: false
   mirror: always
 
 - name: browser.find.ignore_ruby_annotations
