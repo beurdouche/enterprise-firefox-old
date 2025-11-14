@@ -31,6 +31,7 @@ EXTRA_JS_MODULES += [
     "FxAccountsStorage.sys.mjs",
     "FxAccountsTelemetry.sys.mjs",
     "FxAccountsWebChannel.sys.mjs",
+    "FxEnterpriseKeys.sys.mjs",
 ]
 
 XPCOM_MANIFESTS += [

@@ -21,11 +21,14 @@ ChromeUtils.defineESModuleGetters(lazy, {
   BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
   BrowserUsageTelemetry: "resource:///modules/BrowserUsageTelemetry.sys.mjs",
   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
+  CommonUtils: "resource://services-common/utils.sys.mjs",
   ConsoleClient: "resource:///modules/enterprise/ConsoleClient.sys.mjs",
   ContentBlockingPrefs:
     "moz-src:///browser/components/protections/ContentBlockingPrefs.sys.mjs",
   ContextualIdentityService:
     "resource://gre/modules/ContextualIdentityService.sys.mjs",
+  Credentials: "resource://gre/modules/Credentials.sys.mjs",
+  CryptoUtils: "moz-src:///services/crypto/modules/utils.sys.mjs",
   DAPIncrementality: "resource://gre/modules/DAPIncrementality.sys.mjs",
   DAPTelemetrySender: "resource://gre/modules/DAPTelemetrySender.sys.mjs",
   DAPVisitCounter: "resource://gre/modules/DAPVisitCounter.sys.mjs",
@@ -40,6 +43,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   ExtensionsUI: "resource:///modules/ExtensionsUI.sys.mjs",
   FormAutofillUtils: "resource://gre/modules/shared/FormAutofillUtils.sys.mjs",
   Interactions: "moz-src:///browser/components/places/Interactions.sys.mjs",
+  KeyStorage: "resource://gre/modules/KeyStorage.sys.mjs",
   LoginBreaches: "resource:///modules/LoginBreaches.sys.mjs",
   LoginHelper: "resource://gre/modules/LoginHelper.sys.mjs",
   MigrationUtils: "resource:///modules/MigrationUtils.sys.mjs",
@@ -1082,15 +1086,15 @@ BrowserGlue.prototype = {
 
           // Get the primary secret from the console backend
           // The API returns { data: "secret_value" }
-          let primary_secret;
+          let primarySecret;
           try {
             const payload = await lazy.ConsoleClient.getPrimarySecret();
-            primary_secret = payload.data;
-            if (!primary_secret) {
+            primarySecret = payload.data;
+            if (!primarySecret) {
               console.error("EnterpriseStorageEncryption.load: No data field in payload:", payload);
               return;
             }
-            console.log("EnterpriseStorageEncryption.load: primary_secret retreived from the console backend");
+            console.log("EnterpriseStorageEncryption.load: primarySecret retreived from the console backend");
           } catch (e) {
             console.error("EnterpriseStorageEncryption.load: Failed to get primary secret:", e);
             return;
@@ -1112,26 +1116,26 @@ BrowserGlue.prototype = {
           // Check if the PK11 token needs initialization
           if (pk11token.needsUserInit) {
             try {
-              pk11token.initPassword(primary_secret);
-              console.log("EnterpriseStorageEncryption.load: PK11 token password initialized with primary_secret.");
+              pk11token.initPassword(primarySecret);
+              console.log("EnterpriseStorageEncryption.load: PK11 token password initialized with primarySecret.");
             } catch (e) {
               console.error("EnterpriseStorageEncryption.load: Failed to initialize PK11 token password: " + e);
               return;
             }
           } else if (!pk11token.needsLogin()) {
-            // Token doesn't need login (empty password), set it to primary_secret
+            // Token doesn't need login (empty password), set it to primarySecret
             try {
-              pk11token.changePassword("", primary_secret);
-              console.log("EnterpriseStorageEncryption.load: PK11 token password changed from empty to primary_secret.");
+              pk11token.changePassword("", primarySecret);
+              console.log("EnterpriseStorageEncryption.load: PK11 token password changed from empty to primarySecret.");
             } catch (e) {
-              console.error("EnterpriseStorageEncryption.load: Failed to change password from empty to primary_secret: " + e);
+              console.error("EnterpriseStorageEncryption.load: Failed to change password from empty to primarySecret: " + e);
               return;
             }
           } else {
-            // Token needs login - verify the password matches primary_secret
+            // Token needs login - verify the password matches primarySecret
             let isPasswordValid;
             try {
-              isPasswordValid = pk11token.checkPassword(primary_secret);
+              isPasswordValid = pk11token.checkPassword(primarySecret);
             } catch (e) {
               console.error("EnterpriseStorageEncryption.load: Error checking password against PK11 token: " + e);
               return;
@@ -1145,6 +1149,36 @@ BrowserGlue.prototype = {
             } else {
               console.log("EnterpriseStorageEncryption.load: Password against the PK11 token is valid");
             }
+          }
+
+          // Initialize the KeyStorage
+          lazy.KeyStorage.init();
+
+          // Set the keystore and enterprise sync prefs to true
+          Services.prefs.setBoolPref("security.storage.keystore.enabled", true);
+          Services.prefs.setBoolPref("security.storage.enterprise.sync.enabled", true);
+          console.log("EnterpriseStorageEncryption.load: Enabled enterprise keystore and sync");
+
+          // Derive syncSecret using HKDF on primarySecret
+          try {
+            const primarySecretBytes = lazy.CommonUtils.stringToBytes(primarySecret);
+
+            // Use HKDF to derive syncSecret (32 bytes)
+            // Following the standard FxA pattern, we use undefined for salt and
+            // rely on the info/context parameter for domain separation
+            const syncSecretBytes = await lazy.CryptoUtils.hkdf(
+              primarySecretBytes,
+              undefined,
+              lazy.CommonUtils.stringToBytes(lazy.Credentials.constants.PROTOCOL_VERSION + "enterprise_sync"),
+              32
+            );
+            console.log("EnterpriseStorageEncryption.load: Derived syncSecret");
+
+            // Encrypt and store the syncSecret to keystore
+            await lazy.KeyStorage.encryptAndStoreKey("sync", new Uint8Array(syncSecretBytes));
+            console.log("EnterpriseStorageEncryption.load: Encrypted and stored syncSecret to keystore");
+          } catch (e) {
+            console.error("EnterpriseStorageEncryption.load: Failed to derive/store syncSecret:", e);
           }
 
           console.log("EnterpriseStorageEncryption.load: Done");

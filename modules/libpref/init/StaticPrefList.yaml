@@ -17638,6 +17638,18 @@
   value: false
   mirror: always
 
+# Enable enterprise-managed sync keys.
+- name: security.storage.enterprise.sync.enabled
+  type: bool
+  value: false
+  mirror: always
+
+# Enable keystore file for enterprise storage encryption.
+- name: security.storage.keystore.enabled
+  type: bool
+  value: false
+  mirror: always
+
 - name: security.tls13.aes_128_gcm_sha256
   type: RelaxedAtomicBool
   value: true

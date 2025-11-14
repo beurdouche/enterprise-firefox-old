@@ -29,11 +29,22 @@ const DEPRECATED_DERIVED_KEYS_NAMES = [
 
 const lazy = {};
 
+ChromeUtils.defineESModuleGetters(lazy, {
+  FxEnterpriseKeys: "resource://gre/modules/FxEnterpriseKeys.sys.mjs",
+});
+
 XPCOMUtils.defineLazyPreferenceGetter(
   lazy,
   "oauthEnabled",
   "identity.fxaccounts.oauth.enabled",
   true
+);
+
+XPCOMUtils.defineLazyPreferenceGetter(
+  lazy,
+  "enterpriseSyncEnabled",
+  "security.storage.enterprise.sync.enabled",
+  false
 );
 
 // Is key fetching enabled/possible in the current configuration?
@@ -664,15 +675,35 @@ export class FxAccountsKeys {
   /**
    * Derive the scoped key for the one of our legacy sync-related scopes.
    *
-   * These uses a different key-derivation algoritm that incorporates less server-provided
+   * These uses a different key-derivation algorithm that incorporates less server-provided
    * data, for backwards-compatibility reasons.
    *
+   * For SCOPE_APP_SYNC, this method will attempt to use an enterprise-managed sync key
+   * if security.storage.enterprise.sync.enabled is true. If the enterprise key
+   * cannot be loaded, it falls back to the normal kB-based key derivation.
    */
   async _deriveLegacyScopedKey(uid, kBbytes, scope, scopedKeyMetadata) {
     let kid, key;
     if (scope == SCOPE_APP_SYNC) {
-      kid = await this._deriveXClientState(kBbytes);
-      key = await this._deriveSyncKey(kBbytes);
+      // Attempt to load enterprise-managed sync key if enabled
+      if (lazy.enterpriseSyncEnabled) {
+        const enterpriseKey = await lazy.FxEnterpriseKeys.tryLoadEnterpriseSyncKey();
+
+        if (enterpriseKey) {
+          // Use the enterprise-managed key
+          // Still derive kid from kB for the existing sync infrastructure
+          key = enterpriseKey;
+          kid = await this._deriveXClientState(kBbytes);
+        } else {
+          // Fall back to normal kB-based key derivation
+          kid = await this._deriveXClientState(kBbytes);
+          key = await this._deriveSyncKey(kBbytes);
+        }
+      } else {
+        // Normal kB-based key derivation
+        kid = await this._deriveXClientState(kBbytes);
+        key = await this._deriveSyncKey(kBbytes);
+      }
     } else {
       throw new Error(`Unexpected legacy key-bearing scope: ${scope}`);
     }
