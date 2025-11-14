@@ -326,6 +326,7 @@ PK11_FindCertInSlot
 PK11_FindCertsFromEmailAddress
 PK11_FindCertsFromNickname
 PK11_FindEncodedCertInSlot
+PK11_FindFixedKey
 PK11_FindKeyByAnyCert
 PK11_FindKeyByDERCert
 PK11_FindKeyByKeyID
@@ -343,6 +344,7 @@ PK11_GenerateRandom
 PK11_GenerateRandomOnSlot
 PK11_GetAllSlotsForCert
 PK11_GetAllTokens
+PK11_GetBestKeyLength
 PK11_GetBestSlot
 PK11_GetBestSlotMultiple
 PK11_GetBlockSize
@@ -357,6 +359,7 @@ PK11_GetInternalSlot
 PK11_GetIVLength
 PK11_GetKeyData
 PK11_GetKeyGen
+PK11_GetKeyLength
 PK11_GetLowLevelKeyIDForPrivateKey
 PK11_GetMechanism
 PK11_GetModInfo
@@ -443,6 +446,7 @@ PK11_ReferenceSlot
 PK11_ReferenceSymKey
 PK11_ResetToken
 PK11SDR_Decrypt
+PK11SDR_Encrypt
 PK11SDR_EncryptWithMechanism
 PK11_SetPasswordFunc
 PK11_SetSymKeyNickname
@@ -450,6 +454,7 @@ PK11_Sign
 PK11_SignatureLen
 PK11_SignWithMechanism
 PK11_SignWithSymKey
+PK11_TokenKeyGen
 PK11_TokenKeyGenWithFlags
 PK11_UnwrapPrivKey
 PK11_UnwrapSymKey

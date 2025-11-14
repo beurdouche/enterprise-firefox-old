@@ -6,7 +6,10 @@
 
 #include "BaseVFS.h"
 #include "ErrorList.h"
+#include "mozilla/security/KeyStorage.h"
+#include "ScopedNSSTypes.h"
 #include "nsError.h"
+#include "nsLocalFile.h"
 #include "nsThreadUtils.h"
 #include "nsIFile.h"
 #include "nsIFileURL.h"
@@ -1127,6 +1130,74 @@ nsresult Connection::initialize(nsIFile* aDatabaseFile) {
   return NS_OK;
 }
 
+nsresult Connection::initializeSecure(nsIFile* aDatabaseFile) {
+  NS_ASSERTION(aDatabaseFile, "Passed null file!");
+  NS_ASSERTION(!connectionReady(),
+               "Initialize called on already opened database!");
+  AUTO_PROFILER_LABEL("Connection::initialize", OTHER);
+
+  MOZ_RELEASE_ASSERT(EnsureNSSInitializedChromeOrContent(),
+                     "Could not initialize NSS.");
+
+  nsAutoCString telemetryFilename;
+  nsresult rv = aDatabaseFile->GetNativeLeafName(telemetryFilename);
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  nsCString aDBKey;
+  key::GetKeyForFile(aDatabaseFile, aDBKey);
+
+  /*
+  nsCString obfFilename = telemetryFilename;
+  obfFilename.Append(".secu");
+
+  aDatabaseFile->SetNativeLeafName(obfFilename);
+   */
+
+  bool obfExists = false;
+  aDatabaseFile->Exists(&obfExists);
+
+  if (!obfExists) {
+    // TODO: copy database from existing, unencrypted file
+  }
+
+  // Do not set mFileURL here since this is database does not have an associated
+  // URL.
+  mDatabaseFile = aDatabaseFile;
+
+  nsCString telName;
+  aDatabaseFile->GetNativeLeafName(telName);
+
+  nsAutoString dbPath;
+  aDatabaseFile->GetPath(dbPath);
+
+  nsAutoCString dbSpec =
+      "file:"_ns + NS_ConvertUTF16toUTF8(dbPath) + "?key="_ns + aDBKey;
+
+  int srv = ::sqlite3_open_v2(dbSpec.get(), &mDBConn, mFlags | SQLITE_OPEN_URI,
+                              obfsvfs::GetVFSName());
+  if (srv != SQLITE_OK) {
+    printf("-----\n%s: Failed to open DB %i\n-----\n", telemetryFilename.get(),
+           srv);
+    ::sqlite3_close(mDBConn);
+    mDBConn = nullptr;
+    rv = convertResultCode(srv);
+    RecordOpenStatus(rv);
+    return rv;
+  }
+
+  rv = initializeInternal();
+
+  if (NS_FAILED(rv)) {
+    printf("-----\n%s: Failed to initialise DB connection\n-----\n",
+           telemetryFilename.get());
+  }
+
+  RecordOpenStatus(rv);
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  return NS_OK;
+}
+
 nsresult Connection::initialize(nsIFileURL* aFileURL) {
   NS_ASSERTION(aFileURL, "Passed null file URL!");
   NS_ASSERTION(!connectionReady(),
@@ -1272,7 +1343,7 @@ nsresult Connection::initializeInternal() {
 nsresult Connection::initializeOnAsyncThread(nsIFile* aStorageFile) {
   MOZ_ASSERT(!IsOnCurrentSerialEventTarget(eventTargetOpenedOn));
   nsresult rv = aStorageFile
-                    ? initialize(aStorageFile)
+                    ? initializeSecure(aStorageFile)
                     : initialize(kMozStorageMemoryStorageKey, VoidCString());
   if (NS_FAILED(rv)) {
     // Shutdown the async thread, since initialization failed.
@@ -1949,7 +2020,7 @@ nsresult Connection::initializeClone(Connection* aClone, bool aReadOnly) {
   } else if (mFileURL) {
     rv = aClone->initialize(mFileURL);
   } else {
-    rv = aClone->initialize(mDatabaseFile);
+    rv = aClone->initializeSecure(mDatabaseFile);
   }
   if (NS_FAILED(rv)) {
     return rv;
@@ -1978,6 +2049,11 @@ nsresult Connection::initializeClone(Connection* aClone, bool aReadOnly) {
           rv = aClone->CreateStatement("ATTACH DATABASE :path AS "_ns + name,
                                        getter_AddRefs(attachStmt));
           NS_ENSURE_SUCCESS(rv, rv);
+          {
+            nsCString aDBKey;
+            key::GetKeyForPath(path.get(), aDBKey);
+            path = nsPrintfCString("file:%s?key=%s", path.get(), aDBKey.get());
+          }
           rv = attachStmt->BindUTF8StringByName("path"_ns, path);
           NS_ENSURE_SUCCESS(rv, rv);
           rv = attachStmt->Execute();
@@ -2586,6 +2662,33 @@ Connection::CreateTable(const char* aTableName, const char* aTableSchema) {
   int srv = executeSql(mDBConn, buf.get());
 
   return convertResultCode(srv);
+}
+
+NS_IMETHODIMP
+Connection::AttachDatabase(const char* aPath, const char* aName,
+                           mozIStorageStatementCallback* aCallback,
+                           mozIStoragePendingStatement** _handle) {
+  nsCString aDBKey;
+  key::GetKeyForPath(aPath, aDBKey);
+
+  nsCString path =
+      nsPrintfCString("file:%s?key=%s", nsCString(aPath).get(), aDBKey.get());
+
+  nsCOMPtr<mozIStorageAsyncStatement> stmt;
+  nsresult rv = CreateAsyncStatement(
+      "ATTACH DATABASE :path AS "_ns + nsCString(aName), getter_AddRefs(stmt));
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  rv = stmt->BindUTF8StringByName("path"_ns, path);
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  nsCOMPtr<mozIStoragePendingStatement> pendingStatement;
+  rv = stmt->ExecuteAsync(aCallback, getter_AddRefs(pendingStatement));
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  pendingStatement.forget(_handle);
+
+  return NS_OK;
 }
 
 NS_IMETHODIMP

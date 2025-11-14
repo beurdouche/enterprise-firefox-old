@@ -103,6 +103,15 @@ class Connection final : public mozIStorageConnection,
   nsresult initialize(nsIFile* aDatabaseFile);
 
   /**
+   * Creates the connection to the encrypted database.
+   *
+   * @param aDatabaseFile
+   *        The nsIFile of the location of the database to open, or create if it
+   *        does not exist.
+   */
+  nsresult initializeSecure(nsIFile* aDatabaseFile);
+
+  /**
    * Creates the connection to the database.
    *
    * @param aFileURL
