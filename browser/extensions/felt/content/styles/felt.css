@@ -147,3 +147,41 @@ moz-input-text::part(label) {
 .is-hidden {
   display: none !important;
 }
+
+.felt-login__loading {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  flex: 1;
+  /* stylelint-disable-next-line stylelint-plugin-mozilla/use-space-tokens */
+  gap: 24px;
+}
+
+#felt-loading-canvas {
+  /* stylelint-disable-next-line stylelint-plugin-mozilla/use-size-tokens */
+  width: 140px;
+  /* stylelint-disable-next-line stylelint-plugin-mozilla/use-size-tokens */
+  height: 320px;
+}
+
+.felt-loader__text {
+  color: var(--text-color);
+  /* stylelint-disable-next-line stylelint-plugin-mozilla/use-font-size-tokens */
+  font-size: 18px;
+  /* stylelint-disable-next-line stylelint-plugin-mozilla/use-font-weight-tokens */
+  font-weight: 300;
+  letter-spacing: 0.5px;
+  animation: felt-text-pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes felt-text-pulse {
+  0%,
+  100% {
+    opacity: 0.6;
+  }
+
+  50% {
+    opacity: 1;
+  }
+}
