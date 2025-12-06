@@ -147,6 +147,194 @@ function setupMarionetteEnvironment() {
   Services.obs.notifyObservers(window, "browser-idle-startup-tasks-finished");
 }
 
+/**
+ * Rotating DNA double helix animation with ATGC base pairs.
+ */
+class LoadingAnimation {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext("2d");
+    this.animationId = null;
+    this.cx = canvas.width / 2;
+    this.cy = canvas.height / 2;
+
+    this.helixRadius = 30;
+    this.verticalSpacing = 10;
+    this.nodeCount = 28;
+    this.nodeRadius = 5;
+
+    this.bases = {
+      A: { r: 99, g: 102, b: 241 },
+      T: { r: 244, g: 114, b: 182 },
+      G: { r: 16, g: 185, b: 129 },
+      C: { r: 251, g: 146, b: 60 },
+    };
+
+    this.basePairs = this.generateBasePairs();
+  }
+
+  generateBasePairs() {
+    const pairs = [];
+    const pairings = [
+      ["A", "T"],
+      ["T", "A"],
+      ["G", "C"],
+      ["C", "G"],
+    ];
+    for (let i = 0; i < this.nodeCount; i++) {
+      const pair = pairings[i % 4];
+      pairs.push({ left: pair[0], right: pair[1] });
+    }
+    return pairs;
+  }
+
+  animate(timestamp) {
+    const time = timestamp * 0.001;
+    const rotation = time * 1.8;
+
+    this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+
+    const nodes1 = [];
+    const nodes2 = [];
+    const startY = this.cy - ((this.nodeCount - 1) * this.verticalSpacing) / 2;
+
+    for (let i = 0; i < this.nodeCount; i++) {
+      const y = startY + i * this.verticalSpacing;
+      const angle = rotation + (i * Math.PI) / 4;
+
+      const x1 = this.cx + Math.cos(angle) * this.helixRadius;
+      const z1 = Math.sin(angle);
+
+      const x2 = this.cx + Math.cos(angle + Math.PI) * this.helixRadius;
+      const z2 = Math.sin(angle + Math.PI);
+
+      const pair = this.basePairs[i];
+      nodes1.push({ x: x1, y, z: z1, base: pair.left });
+      nodes2.push({ x: x2, y, z: z2, base: pair.right });
+    }
+
+    for (let i = 0; i < this.nodeCount; i++) {
+      const n1 = nodes1[i];
+      const n2 = nodes2[i];
+      const c1 = this.bases[n1.base];
+      const c2 = this.bases[n2.base];
+
+      const gradient = this.ctx.createLinearGradient(n1.x, n1.y, n2.x, n2.y);
+      const op1 = 0.25 + ((n1.z + 1) / 2) * 0.5;
+      const op2 = 0.25 + ((n2.z + 1) / 2) * 0.5;
+      gradient.addColorStop(0, `rgba(${c1.r}, ${c1.g}, ${c1.b}, ${op1})`);
+      gradient.addColorStop(
+        0.5,
+        `rgba(148, 163, 184, ${((op1 + op2) / 2) * 0.4})`
+      );
+      gradient.addColorStop(1, `rgba(${c2.r}, ${c2.g}, ${c2.b}, ${op2})`);
+
+      this.ctx.strokeStyle = gradient;
+      this.ctx.lineWidth = 1.5;
+      this.ctx.beginPath();
+      this.ctx.moveTo(n1.x, n1.y);
+      this.ctx.lineTo(n2.x, n2.y);
+      this.ctx.stroke();
+    }
+
+    const allNodes = [
+      ...nodes1.map((n, i) => ({ ...n, idx: i })),
+      ...nodes2.map((n, i) => ({ ...n, idx: i })),
+    ];
+    allNodes.sort((a, b) => a.z - b.z);
+
+    for (const node of allNodes) {
+      const depth = (node.z + 1) / 2;
+      const scale = 0.4 + depth * 0.6;
+      const opacity = 0.25 + depth * 0.75;
+      const r = this.nodeRadius * scale;
+
+      const color = this.bases[node.base];
+
+      const glow = this.ctx.createRadialGradient(
+        node.x,
+        node.y,
+        0,
+        node.x,
+        node.y,
+        r * 2.5
+      );
+      glow.addColorStop(
+        0,
+        `rgba(${color.r}, ${color.g}, ${color.b}, ${opacity * 0.35})`
+      );
+      glow.addColorStop(1, "transparent");
+      this.ctx.fillStyle = glow;
+      this.ctx.beginPath();
+      this.ctx.arc(node.x, node.y, r * 2.5, 0, Math.PI * 2);
+      this.ctx.fill();
+
+      const sphereGrad = this.ctx.createRadialGradient(
+        node.x - r * 0.35,
+        node.y - r * 0.35,
+        0,
+        node.x,
+        node.y,
+        r
+      );
+      sphereGrad.addColorStop(
+        0,
+        `rgba(${Math.min(255, color.r + 60)}, ${Math.min(255, color.g + 60)}, ${Math.min(255, color.b + 60)}, ${opacity})`
+      );
+      sphereGrad.addColorStop(
+        0.6,
+        `rgba(${color.r}, ${color.g}, ${color.b}, ${opacity})`
+      );
+      sphereGrad.addColorStop(
+        1,
+        `rgba(${Math.floor(color.r * 0.7)}, ${Math.floor(color.g * 0.7)}, ${Math.floor(color.b * 0.7)}, ${opacity})`
+      );
+
+      this.ctx.fillStyle = sphereGrad;
+      this.ctx.beginPath();
+      this.ctx.arc(node.x, node.y, r, 0, Math.PI * 2);
+      this.ctx.fill();
+    }
+
+    this.animationId = requestAnimationFrame(ts => this.animate(ts));
+  }
+
+  start() {
+    this.animate(performance.now());
+  }
+
+  stop() {
+    if (this.animationId) {
+      cancelAnimationFrame(this.animationId);
+      this.animationId = null;
+    }
+  }
+}
+
+let loadingAnimation = null;
+
+function showLoadingAnimation() {
+  document.querySelector(".felt-login__sso").classList.add("is-hidden");
+  document.querySelector(".felt-login__email-pane").classList.add("is-hidden");
+  document.querySelector(".felt-login__loading").classList.remove("is-hidden");
+
+  const canvas = document.getElementById("felt-loading-canvas");
+  if (canvas) {
+    loadingAnimation = new LoadingAnimation(canvas);
+    loadingAnimation.start();
+  }
+}
+
+function stopLoadingAnimation() {
+  if (loadingAnimation) {
+    loadingAnimation.stop();
+    loadingAnimation = null;
+  }
+}
+
+window.showLoadingAnimation = showLoadingAnimation;
+window.stopLoadingAnimation = stopLoadingAnimation;
+
 window.addEventListener(
   "load",
   () => {

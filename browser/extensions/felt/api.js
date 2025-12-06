@@ -160,10 +160,18 @@ this.felt = class extends ExtensionAPI {
 
       case "FeltParent:FirefoxStarting": {
         Services.startup.enterLastWindowClosingSurvivalArea();
-        Services.ww.unregisterNotification(this._winObserver);
-        this._win.close();
-        const success = Services.felt.makeBackgroundProcess(true);
-        console.debug(`FeltExtension: makeBackgroundProcess? ${success}`);
+        if (this._win?.showLoadingAnimation) {
+          this._win.showLoadingAnimation();
+        }
+        this._win.setTimeout(() => {
+          if (this._win?.stopLoadingAnimation) {
+            this._win.stopLoadingAnimation();
+          }
+          Services.ww.unregisterNotification(this._winObserver);
+          this._win.close();
+          const success = Services.felt.makeBackgroundProcess(true);
+          console.debug(`FeltExtension: makeBackgroundProcess? ${success}`);
+        }, 3000);
         break;
       }
 
